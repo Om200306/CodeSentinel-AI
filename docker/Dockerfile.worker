@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim AS python-builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements-app.txt /tmp/requirements-app.txt
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir -r /tmp/requirements-app.txt
+
+
+FROM node:20-alpine AS node-tools
+
+WORKDIR /build
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
+
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:/app/node_modules/.bin:$PATH"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends docker.io nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY --from=python-builder /opt/venv /opt/venv
+COPY --from=node-tools /build/node_modules /app/node_modules
+COPY package.json /app/package.json
+COPY app /app/app
+COPY alembic.ini /app/alembic.ini
+COPY migrations /app/migrations
+
+RUN useradd --uid 10001 --create-home worker \
+    && mkdir -p /tmp/codesentinel-sandbox \
+    && chown -R 10001:10001 /app /tmp/codesentinel-sandbox
+
+USER 10001:10001
+
+STOPSIGNAL SIGTERM
+
+CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,celery", "--loglevel=INFO"]

@@ -1,0 +1,141 @@
+import { lazy, Suspense } from "react";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
+import { ErrorBoundary } from "@/components/common/ErrorBoundary";
+import { LoadingState } from "@/components/common/LoadingState";
+import { AppShell } from "@/components/layout/AppShell";
+import { AuthProvider } from "@/context/AuthContext";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { ToastProvider } from "@/context/ToastContext";
+import { AuthCallback } from "@/pages/AuthCallback";
+import { Dashboard } from "@/pages/Dashboard";
+import { Login } from "@/pages/Login";
+
+const Repositories = lazy(() =>
+  import("@/pages/Repositories").then((m) => ({ default: m.Repositories })),
+);
+const PullRequests = lazy(() =>
+  import("@/pages/PullRequests").then((m) => ({ default: m.PullRequests })),
+);
+const Jobs = lazy(() =>
+  import("@/pages/Jobs").then((m) => ({ default: m.Jobs })),
+);
+const JobDetails = lazy(() =>
+  import("@/pages/JobDetails").then((m) => ({ default: m.JobDetails })),
+);
+const Intelligence = lazy(() =>
+  import("@/pages/Intelligence").then((m) => ({ default: m.Intelligence })),
+);
+const ReviewHistory = lazy(() =>
+  import("@/pages/ReviewHistory").then((m) => ({ default: m.ReviewHistory })),
+);
+const ReviewDetails = lazy(() =>
+  import("@/pages/ReviewDetails").then((m) => ({ default: m.ReviewDetails })),
+);
+const Settings = lazy(() =>
+  import("@/pages/Settings").then((m) => ({ default: m.Settings })),
+);
+
+function LazyPage({ children }: { children: React.ReactNode }) {
+  return (
+    <Suspense fallback={<LoadingState message="Loading view..." />}>
+      {children}
+    </Suspense>
+  );
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <ThemeProvider>
+        <ToastProvider>
+          <BrowserRouter>
+            <AuthProvider>
+              <Routes>
+                <Route path="/login" element={<Login />} />
+                <Route path="/auth/callback" element={<AuthCallback />} />
+
+                <Route
+                  element={
+                    <ProtectedRoute>
+                      <AppShell />
+                    </ProtectedRoute>
+                  }
+                >
+                  <Route path="/" element={<Dashboard />} />
+                  <Route
+                    path="/repositories"
+                    element={
+                      <LazyPage>
+                        <Repositories />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/pull-requests"
+                    element={
+                      <LazyPage>
+                        <PullRequests />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/jobs"
+                    element={
+                      <LazyPage>
+                        <Jobs />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/jobs/:jobId"
+                    element={
+                      <LazyPage>
+                        <JobDetails />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/intelligence"
+                    element={
+                      <LazyPage>
+                        <Intelligence />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/history"
+                    element={
+                      <LazyPage>
+                        <ReviewHistory />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/reviews/:reviewId"
+                    element={
+                      <LazyPage>
+                        <ReviewDetails />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/settings"
+                    element={
+                      <LazyPage>
+                        <Settings />
+                      </LazyPage>
+                    }
+                  />
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Route>
+              </Routes>
+            </AuthProvider>
+          </BrowserRouter>
+        </ToastProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
+  );
+}
+
+export default App;

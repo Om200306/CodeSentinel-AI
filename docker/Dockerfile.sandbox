@@ -1,0 +1,17 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV HOME=/tmp
+
+# Install only the test runner.
+RUN pip install --no-cache-dir pytest==8.3.5
+
+# Use a non-root account.
+RUN useradd --uid 10001 --create-home sandbox
+
+USER 10001:10001
+
+WORKDIR /workspace
+
+CMD ["python", "--version"]

@@ -1,0 +1,127 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: codesentinel-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-codesentinel}
+      POSTGRES_USER: ${POSTGRES_USER:-codesentinel_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment or .env}
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - codesentinel_pgdata:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-codesentinel_user} -d ${POSTGRES_DB:-codesentinel}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+    networks:
+      - codesentinel-backend-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: codesentinel-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+
+    ports:
+      - "6379:6379"
+
+    volumes:
+      - codesentinel_redisdata:/data
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+    networks:
+      - codesentinel-backend-net
+
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: codesentinel-docker-proxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      INFO: 1
+      PING: 1
+      VERSION: 1
+      POST: 1
+      DELETE: 1
+      BUILD: 0
+      COMMIT: 0
+      CONFIGS: 0
+      EXEC: 0
+      NETWORKS: 0
+      NODES: 0
+      PLUGINS: 0
+      SECRETS: 0
+      SERVICES: 0
+      SWARM: 0
+      SYSTEM: 0
+      TASKS: 0
+      VOLUMES: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - codesentinel-sandbox-net
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    container_name: codesentinel-celery-worker
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,celery", "--loglevel=INFO"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-codesentinel_user}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment or .env}@postgres:5432/${POSTGRES_DB:-codesentinel}
+      REDIS_URL: ${WORKER_REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${WORKER_CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${WORKER_CELERY_RESULT_BACKEND:-redis://redis:6379/0}
+      DOCKER_HOST: tcp://docker-proxy:2375
+      SANDBOX_WORK_DIR: /tmp/codesentinel-sandbox
+    volumes:
+      - ${SANDBOX_HOST_WORKDIR:-/tmp/codesentinel-sandbox}:/tmp/codesentinel-sandbox
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      docker-proxy:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A app.celery_app:celery_app inspect ping -d celery@$$HOSTNAME",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - codesentinel-backend-net
+      - codesentinel-sandbox-net
+
+volumes:
+  codesentinel_pgdata:
+  codesentinel_redisdata:
+
+networks:
+  codesentinel-backend-net:
+  codesentinel-sandbox-net:
+    internal: true
