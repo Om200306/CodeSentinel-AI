@@ -52,25 +52,34 @@ class EmbeddingService:
     def __init__(self, max_cache_size: int = 5000):
         self._cache: dict[tuple[str, str], list[float]] = {}
         self._max_cache_size = max_cache_size
+        self._clients: dict[tuple[str, str, float], object] = {}
 
     def resolve_provider_and_model(self) -> tuple[str, str]:
-        """Resolve embedding provider/model strictly from embedding settings (never chat LLM)."""
-        provider = settings.EMBEDDING_PROVIDER.strip().lower()
-        model = settings.EMBEDDING_MODEL.strip() or "nomic-embed-text:latest"
+        """Resolve embedding provider/model from EMBEDDING_PROVIDER, EMBEDDING_MODEL, and EMBEDDING_API_KEY."""
+        provider = (settings.EMBEDDING_PROVIDER or "auto").strip().lower()
+        model = (settings.EMBEDDING_MODEL or "").strip()
         if provider == "auto":
-            if settings.OPENAI_API_KEY:
-                return "openai", "text-embedding-3-small"
+            if settings.resolve_embedding_api_key("openai"):
+                return "openai", model or "text-embedding-3-small"
+            if settings.resolve_embedding_api_key("gemini"):
+                return "gemini", model or "text-embedding-004"
             if settings.LLM_PROVIDER.strip().lower() == "ollama":
-                return "ollama", model
+                return "ollama", model or "nomic-embed-text:latest"
             return "local", f"local-hash-{LOCAL_EMBEDDING_DIM}"
 
         if provider == "local":
             return "local", f"local-hash-{LOCAL_EMBEDDING_DIM}"
         if provider == "groq":
             raise ValueError(
-                "Groq chat models do not support embedding generation; configure EMBEDDING_PROVIDER=ollama or local."
+                "Groq chat models do not support embedding generation; configure EMBEDDING_PROVIDER=ollama, openai, gemini, or local."
             )
-        return provider, model
+        if provider == "openai":
+            return "openai", model or "text-embedding-3-small"
+        if provider == "gemini":
+            return "gemini", model or "text-embedding-004"
+        if provider == "ollama":
+            return "ollama", model or "nomic-embed-text:latest"
+        return provider, model or "nomic-embed-text:latest"
 
     def embed_texts(
         self,
@@ -160,16 +169,56 @@ class EmbeddingService:
         if provider == "ollama":
             import ollama
 
-            client = ollama.Client(host=settings.OLLAMA_BASE_URL, timeout=req_timeout)
-            resp = client.embed(model=model, input=texts)
+            base_url = (
+                settings.LLM_BASE_URL.strip()
+                if (settings.LLM_PROVIDER or "").strip().lower() == "ollama" and settings.LLM_BASE_URL.strip()
+                else settings.OLLAMA_BASE_URL
+            )
+            c_key = ("ollama", base_url, req_timeout)
+            client = self._clients.get(c_key)
+            if client is None:
+                client = ollama.Client(host=base_url, timeout=req_timeout)
+                self._clients[c_key] = client
+            resp = client.embed(model=model, input=texts)  # type: ignore[attr-defined]
             return [_l2_normalize(list(vec)) for vec in resp["embeddings"]]
 
         if provider == "openai":
             from openai import OpenAI
 
-            client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=req_timeout)
-            resp = client.embeddings.create(model=model, input=texts)
+            api_key = settings.resolve_embedding_api_key("openai")
+            if not api_key:
+                raise ValueError("EMBEDDING_API_KEY / OPENAI_API_KEY is not configured for OpenAI embeddings.")
+            c_key = ("openai", hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12], req_timeout)
+            client = self._clients.get(c_key)
+            if client is None:
+                client = OpenAI(api_key=api_key, timeout=req_timeout)
+                self._clients[c_key] = client
+            resp = client.embeddings.create(model=model, input=texts)  # type: ignore[attr-defined]
             return [_l2_normalize(list(item.embedding)) for item in resp.data]
+
+        if provider == "gemini":
+            import httpx
+
+            api_key = settings.resolve_embedding_api_key("gemini")
+            if not api_key:
+                raise ValueError("EMBEDDING_API_KEY / GEMINI_API_KEY is not configured for Gemini embeddings.")
+            base_url = (settings.GEMINI_BASE_URL or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+            url = f"{base_url}/models/{model}:batchEmbedContents"
+            requests_payload = [
+                {"model": f"models/{model}", "content": {"parts": [{"text": t}]}}
+                for t in texts
+            ]
+            with httpx.Client(timeout=req_timeout) as client:
+                resp = client.post(
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                    json={"requests": requests_payload},
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Gemini embedding API error HTTP {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+            embeddings = data.get("embeddings") or []
+            return [_l2_normalize(list(item.get("values") or [])) for item in embeddings]
 
         if provider == "local":
             return [self._local_hash_embedding(text) for text in texts]

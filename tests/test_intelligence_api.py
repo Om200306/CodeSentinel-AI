@@ -17,8 +17,8 @@ from app.services import embedding_service as emb_module
 from app.services import pr_analysis_service as pr_analysis_module
 from app.services import rag_service as rag_module
 from app.services import review_memory_service as mem_module
-from app.services.embedding_service import EmbeddingService
 from app.services.auth_service import auth_service
+from app.services.embedding_service import EmbeddingService
 from app.services.github_service import github_services
 from app.services.pr_analysis_service import analysis_service
 from app.services.review_history_service import review_history_service

@@ -25,6 +25,7 @@ from app.services.llm.exceptions import (
     LLMRefusalError,
     LLMResponseError,
     LLMTruncatedResponseError,
+    is_fatal_cancellation_error,
     is_invalid_schema_rejection,
 )
 from app.services.llm.manager import LLMExecutionMetadata, llm_manager
@@ -299,6 +300,8 @@ def _invoke_structured_with_fallback_inner(
             operation_name=operation_name,
         )
     except Exception as exc:
+        if is_fatal_cancellation_error(exc):
+            raise
         if is_invalid_schema_rejection(exc):
             logger.error("%s schema rejected by provider (no retry): %s", operation_name, exc)
             raise

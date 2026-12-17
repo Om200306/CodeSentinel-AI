@@ -22,8 +22,13 @@ class OllamaProvider(BaseLLMProvider):
 
     provider_name = "ollama"
 
+    def _base_url(self) -> str:
+        if (settings.LLM_PROVIDER or "").strip().lower() == "ollama" and (settings.LLM_BASE_URL or "").strip():
+            return settings.LLM_BASE_URL.strip()
+        return (settings.OLLAMA_BASE_URL or "").strip()
+
     def is_configured(self) -> bool:
-        base_url = (settings.OLLAMA_BASE_URL or "").strip()
+        base_url = self._base_url()
         if not base_url:
             return False
         # Ollama is usable either when explicitly primary or when OLLAMA_ENABLED=True.
@@ -43,13 +48,15 @@ class OllamaProvider(BaseLLMProvider):
         return True, None
 
     def get_model_spec(self, model_id: str) -> ModelSpec:
-        cleaned = (model_id or "").strip() or settings.OLLAMA_MODEL or settings.LLM_MODEL or "qwen3:1.7b"
+        cleaned = (model_id or "").strip() or (settings.LLM_MODEL if (settings.LLM_PROVIDER or "").strip().lower() == "ollama" and settings.LLM_MODEL.strip() else "") or settings.OLLAMA_MODEL or settings.LLM_MODEL or "qwen3:1.7b"
+        cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+        cfg_out = int(settings.LLM_MAX_OUTPUT_TOKENS or 0)
         spec = ModelSpec(
             provider=self.provider_name,
             model_id=cleaned,
             context_window=32768,
-            max_input_tokens=max(400, int(settings.LLM_MAX_INPUT_TOKENS)),
-            max_output_tokens=max(200, int(settings.LLM_MAX_OUTPUT_TOKENS)),
+            max_input_tokens=max(400, cfg_in if cfg_in > 0 else 6000),
+            max_output_tokens=max(200, cfg_out if cfg_out > 0 else 2500),
             tpm_limit=120000,
             rpm_limit=120,
             safety_ratio=1.0,
@@ -74,7 +81,7 @@ class OllamaProvider(BaseLLMProvider):
         out_tokens = int(max_output_tokens or spec.max_output_tokens)
         return ChatOllama(
             model=spec.model_id,
-            base_url=settings.OLLAMA_BASE_URL,
+            base_url=self._base_url(),
             temperature=0,
             num_predict=out_tokens,
             client_kwargs={"timeout": timeout},
@@ -91,6 +98,7 @@ class OllamaProvider(BaseLLMProvider):
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
         diagnostics_out: dict[str, int] | None = None,
+        response_headers_out: dict[str, str] | None = None,
     ) -> tuple[T, list[str], dict[str, int] | None]:
         llm = self.build_chat_model(
             model_id,
@@ -107,5 +115,5 @@ class OllamaProvider(BaseLLMProvider):
             model_name=model_id,
             diagnostics_out=diagnostics_out,
             use_strict_schema=False,
-            supports_json_mode=False,
+            supports_json_mode=True,
         )

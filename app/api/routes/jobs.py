@@ -155,6 +155,7 @@ def submit_repository_review(
             "branch": request.branch,
             "user_id": current_user.id,
             **({"enable_multi_agent": True} if request.enable_multi_agent else {}),
+            **({"generate_tests": False} if not request.generate_tests else {}),
         },
         queued_message="Repository review job submitted.",
     )

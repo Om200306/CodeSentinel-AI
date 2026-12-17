@@ -18,6 +18,10 @@ def _configure_all_providers(monkeypatch):
     monkeypatch.setattr(settings, "OLLAMA_ENABLED", True)
     monkeypatch.setattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")
     monkeypatch.setattr(settings, "LLM_RATE_LIMIT_BACKEND", "memory")
+    monkeypatch.setattr(settings, "SECURITY_AGENT_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(settings, "ARCHITECTURE_AGENT_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "TEST_GENERATOR_AGENT_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "PERFORMANCE_AGENT_MODEL", "openai/gpt-oss-20b")
 
 
 def test_agent_specific_model_routing_and_missing_provider_exclusion(monkeypatch):

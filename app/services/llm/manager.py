@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -23,6 +25,7 @@ from app.services.llm.exceptions import (
     LLMPrivacyPolicyError,
     LLMQuotaWaitTimeoutError,
     classify_llm_error,
+    is_fatal_cancellation_error,
 )
 from app.services.llm.providers.base import BaseLLMProvider, ModelSpec
 from app.services.llm.rate_limiter import (
@@ -42,6 +45,28 @@ from app.services.llm.token_tracker import (
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+_JOB_DEADLINE_CTX: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "codesentinel_job_deadline_monotonic",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def job_deadline_scope(deadline_monotonic: float | None) -> Iterator[None]:
+    """Bind a monotonic job deadline for all LLM invocations within the scope."""
+    if deadline_monotonic is None:
+        yield
+        return
+    tok = _JOB_DEADLINE_CTX.set(float(deadline_monotonic))
+    try:
+        yield
+    finally:
+        _JOB_DEADLINE_CTX.reset(tok)
+
+
+def get_job_deadline() -> float | None:
+    return _JOB_DEADLINE_CTX.get()
 
 
 @dataclass(slots=True)
@@ -166,7 +191,7 @@ class LLMManager:
 
     @staticmethod
     def estimate_reservation_tokens(estimated_input: int, spec: ModelSpec) -> int:
-        expected_output = min(spec.max_output_tokens, max(200, estimated_input // 4))
+        expected_output = min(spec.max_output_tokens, max(150, estimated_input // 5))
         return max(1, estimated_input + expected_output)
 
     def invoke_structured(
@@ -185,6 +210,7 @@ class LLMManager:
         max_retries: int | None = None,
         max_wait_seconds: float | None = None,
         timeout_seconds: float | None = None,
+        job_deadline_monotonic: float | None = None,
     ) -> LLMInvocationResult:
         """Execute a structured LLM invocation with rate limiting, retries, and provider fallback."""
         overall_start = time.monotonic()
@@ -266,10 +292,25 @@ class LLMManager:
             float(max_wait_seconds if max_wait_seconds is not None else settings.LLM_MAX_WAIT_SECONDS)
             + per_call_timeout,
         )
+        effective_job_deadline = (
+            job_deadline_monotonic
+            if job_deadline_monotonic is not None
+            else get_job_deadline()
+        )
+        if effective_job_deadline is not None:
+            if effective_job_deadline <= overall_start:
+                raise LLMQuotaWaitTimeoutError(
+                    f"Remaining job deadline exhausted before {agent_name} invocation.",
+                    category=LLMErrorCategory.TIMEOUT,
+                )
+            overall_deadline = min(overall_deadline, effective_job_deadline)
 
+        usage_is_estimated = False
         for idx, cand in enumerate(candidates):
             remaining_attempts_budget = max_total_attempts - total_attempts_used
             if remaining_attempts_budget <= 0:
+                break
+            if time.monotonic() >= overall_deadline:
                 break
 
             cb_ok, cb_reason = self.circuit_breaker.is_available(
@@ -317,6 +358,8 @@ class LLMManager:
                 cand=cand,
                 est_reserve=est_reserve,
                 effective_wait_cap=effective_wait_cap,
+                attempts_tracker=attempts_tracker,
+                first_failed=first_failed_route,
             ) -> tuple[Any, list[str], dict[str, int] | None]:
                 nonlocal last_reservation, total_queue_wait_seconds, total_wait_seconds
                 nonlocal total_provider_calls, total_provider_duration_ms, fallback_attempts
@@ -336,17 +379,21 @@ class LLMManager:
                     response_headers: dict[str, str] = {}
                     provider_started = time.monotonic()
                     try:
-                        if cand.is_fallback and first_failed_route is not None and not attempts_tracker.get("fallback_started"):
+                        if cand.is_fallback and (first_failed is not None or routing_reason == "capacity_aware_routing") and not attempts_tracker.get("fallback_started"):
                             fallback_attempts += 1
                             attempts_tracker["fallback_started"] = 1
-                            prev_prov, _, prev_mod = first_failed_route.partition("/")
+                            if first_failed is not None:
+                                prev_prov, _, prev_mod = first_failed.partition("/")
+                            else:
+                                prev_prov = (primary_provider or settings.LLM_PROVIDER or "groq").strip().lower()
+                                prev_mod = requested_model
                             metrics_registry.record_llm_fallback(
                                 agent=agent_name,
                                 from_provider=prev_prov,
                                 from_model=prev_mod,
                                 to_provider=cand.provider_name,
                                 to_model=cand.model_id,
-                                reason=attempt_logs[-1]["category"] if attempt_logs else "error",
+                                reason=attempt_logs[-1]["category"] if attempt_logs else routing_reason,
                             )
                         invoke_kwargs: dict[str, Any] = {
                             "operation_name": f"{operation_name} ({cand.provider_name}/{cand.model_id})",
@@ -378,6 +425,7 @@ class LLMManager:
                                 cand.spec.quota_scope,
                                 response_headers,
                             )
+                        nonlocal usage_is_estimated
                         attempt_usage = usage
                         if not attempt_usage and call_diag.get("usage_total_tokens", 0) > 0:
                             attempt_usage = {
@@ -385,6 +433,8 @@ class LLMManager:
                                 "output_tokens": call_diag.get("usage_output_tokens", 0),
                                 "total_tokens": call_diag.get("usage_total_tokens", 0),
                             }
+                        if call_diag.get("usage_is_estimated"):
+                            usage_is_estimated = True
                         _record_attempt_usage(cand.spec, attempt_usage)
                         metrics_registry.record_llm_provider_duration(
                             provider=cand.provider_name,
@@ -398,6 +448,9 @@ class LLMManager:
                             self.rate_limiter.reconcile(reservation, actual_tokens=est_input_tokens)
                         return parsed, warnings, attempt_usage
                     except Exception as call_exc:
+                        if is_fatal_cancellation_error(call_exc):
+                            self.rate_limiter.reconcile(reservation, refund=True)
+                            raise
                         prov_elapsed = time.monotonic() - provider_started
                         total_provider_duration_ms += prov_elapsed * 1000.0
                         total_provider_calls += 1 + call_diag.get("json_mode_fallback_attempts", 0)
@@ -455,7 +508,17 @@ class LLMManager:
                                 provider=cand.provider_name,
                                 model=cand.model_id,
                             )
-                            self.rate_limiter.reconcile(reservation, actual_tokens=est_input_tokens)
+                            self.rate_limiter.reconcile(reservation, refund=True)
+                        elif classified_inner.category in {
+                            LLMErrorCategory.TIMEOUT,
+                            LLMErrorCategory.UNAVAILABLE,
+                            LLMErrorCategory.SERVER_ERROR,
+                            LLMErrorCategory.DAILY_QUOTA_EXHAUSTED,
+                        }:
+                            if err_tot > 0:
+                                self.rate_limiter.reconcile(reservation, actual_tokens=err_tot)
+                            else:
+                                self.rate_limiter.reconcile(reservation, refund=True)
                         raise
 
             def _on_rate_limit(delay: float, cand=cand) -> None:
@@ -505,6 +568,14 @@ class LLMManager:
                     else None
                 )
 
+                prov_status = (
+                    "error_recovered" if total_structured_output_failures > 0 else "ok"
+                )
+                u_source = (
+                    "estimated"
+                    if usage_is_estimated
+                    else ("provider" if tot_tok > 0 else "unavailable")
+                )
                 record = self.tracker.record(
                     agent=agent_name,
                     provider=cand.provider_name,
@@ -525,6 +596,8 @@ class LLMManager:
                     duration_ms=duration_ms,
                     status="success",
                     cost_override_usd=cost_override,
+                    provider_status=prov_status,
+                    usage_source=u_source,
                 )
 
                 metadata = LLMExecutionMetadata(
@@ -612,6 +685,8 @@ class LLMManager:
                 continue
 
             except Exception as exc:
+                if is_fatal_cancellation_error(exc):
+                    raise
                 classified = last_classified or classify_llm_error(
                     exc,
                     provider=cand.provider_name,
@@ -639,6 +714,12 @@ class LLMManager:
                     cand.provider.mark_model_unavailable(cand.model_id, reason=str(exc)[:160])
 
                 if classified.trip_circuit:
+                    immediate_categories = {
+                        LLMErrorCategory.AUTH_ERROR,
+                        LLMErrorCategory.PERMISSION_DENIED,
+                        LLMErrorCategory.NOT_FOUND,
+                        LLMErrorCategory.DAILY_QUOTA_EXHAUSTED,
+                    }
                     cb_cooldown = (
                         3600.0
                         if classified.category
@@ -651,7 +732,7 @@ class LLMManager:
                     self.circuit_breaker.record_failure(
                         cand.provider_name,
                         cand.model_id,
-                        trip_immediately=True,
+                        trip_immediately=(classified.category in immediate_categories),
                         cooldown_seconds=cb_cooldown,
                         reason=classified.category.value,
                     )

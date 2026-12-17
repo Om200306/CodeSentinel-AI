@@ -8,10 +8,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+import httpx
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel
 
+from app.agents.token_budget import estimate_tokens
 from app.config import settings
 from app.core.metrics import metrics_registry
 from app.core.security import redact_secrets
@@ -22,6 +24,7 @@ from app.services.llm.exceptions import (
     LLMRefusalError,
     LLMResponseError,
     LLMTruncatedResponseError,
+    is_fatal_cancellation_error,
     is_invalid_schema_rejection,
 )
 from app.services.llm.structured_output import (
@@ -63,6 +66,10 @@ class ModelSpec:
     supports_structured_output: bool = True
     supports_strict_json_schema: bool = True
     supports_json_mode: bool = True
+    is_reasoning_model: bool = False
+    reasoning_reserve_tokens: int = 0
+    supports_temperature: bool = True
+    default_temperature: float = 0.2
     quota_group: str | None = None
     cost_per_1k_input_usd: float = 0.0
     cost_per_1k_output_usd: float = 0.0
@@ -71,6 +78,11 @@ class ModelSpec:
     def effective_tpm_limit(self) -> int:
         ratio = max(0.1, min(1.0, float(self.safety_ratio)))
         return max(500, int(self.tpm_limit * ratio))
+
+    @property
+    def effective_max_output_tokens(self) -> int:
+        extra = max(0, int(self.reasoning_reserve_tokens)) if self.is_reasoning_model else 0
+        return max(200, int(self.max_output_tokens) + extra)
 
     @property
     def quota_scope(self) -> str:
@@ -112,6 +124,10 @@ def apply_model_spec_overrides(spec: ModelSpec) -> ModelSpec:
             "supports_structured_output",
             "supports_strict_json_schema",
             "supports_json_mode",
+            "is_reasoning_model",
+            "reasoning_reserve_tokens",
+            "supports_temperature",
+            "default_temperature",
             "quota_group",
             "cost_per_1k_input_usd",
             "cost_per_1k_output_usd",
@@ -199,6 +215,47 @@ def _accumulate_usage_into_diag(
     return usage
 
 
+def build_header_capturing_httpx_client(
+    response_headers_out: dict[str, str] | None,
+    *,
+    timeout_seconds: float,
+) -> httpx.Client | None:
+    """Create an httpx.Client that records HTTP response headers for rate-limit observation."""
+    if response_headers_out is None:
+        return None
+
+    def _on_response(response: httpx.Response) -> None:
+        for k, v in response.headers.items():
+            response_headers_out[str(k).lower()] = str(v)
+
+    return httpx.Client(
+        timeout=max(5.0, float(timeout_seconds)),
+        event_hooks={"response": [_on_response]},
+    )
+
+
+def _extract_error_usage_dict(exc: Exception, *, failed_gen: str | None, prompt_tokens_hint: int) -> tuple[dict[str, int] | None, bool]:
+    """Extract provider usage from error payload or compute a conservative token estimate."""
+    for source in (getattr(exc, "usage", None), getattr(exc, "body", None)):
+        if isinstance(source, dict):
+            u_obj = source.get("usage") if isinstance(source.get("usage"), dict) else source
+            in_t = int(u_obj.get("input_tokens") or u_obj.get("prompt_tokens") or 0)
+            out_t = int(u_obj.get("output_tokens") or u_obj.get("completion_tokens") or 0)
+            tot_t = int(u_obj.get("total_tokens") or (in_t + out_t))
+            if tot_t > 0:
+                return {"input_tokens": in_t, "output_tokens": out_t, "total_tokens": tot_t}, False
+
+    est_in = max(0, int(prompt_tokens_hint))
+    est_out = estimate_tokens(failed_gen) if failed_gen else 0
+    if est_in > 0 or est_out > 0:
+        return {
+            "input_tokens": est_in,
+            "output_tokens": est_out,
+            "total_tokens": est_in + est_out,
+        }, True
+    return None, False
+
+
 def _attempt_failed_generation_recovery(
     exc: Exception,
     schema: type[T],
@@ -207,6 +264,7 @@ def _attempt_failed_generation_recovery(
     provider_name: str,
     model_name: str,
     diagnostics_out: dict[str, int] | None,
+    prompt_tokens_hint: int = 0,
 ) -> tuple[T, list[str], dict[str, int] | None] | None:
     if diagnostics_out is not None:
         diagnostics_out["structured_output_failures"] = (
@@ -219,6 +277,14 @@ def _attempt_failed_generation_recovery(
     )
 
     failed_gen = extract_failed_generation_text(exc)
+    err_usage, is_estimated = _extract_error_usage_dict(
+        exc,
+        failed_gen=failed_gen,
+        prompt_tokens_hint=prompt_tokens_hint,
+    )
+    if err_usage is not None and not is_estimated:
+        _accumulate_usage_into_diag(diagnostics_out, err_usage)
+
     logger.warning(
         "%s structured output validation error: %s | raw_preview=%s",
         operation_name,
@@ -232,6 +298,10 @@ def _attempt_failed_generation_recovery(
         diagnostics_out["repair_attempts"] = diagnostics_out.get("repair_attempts", 0) + 1
     try:
         validated, warnings = parse_and_validate_json(failed_gen, schema)
+        if err_usage is not None and is_estimated:
+            if diagnostics_out is not None:
+                diagnostics_out["usage_is_estimated"] = 1
+            _accumulate_usage_into_diag(diagnostics_out, err_usage)
         metrics_registry.record_llm_json_repair(
             provider=provider_name,
             model=model_name,
@@ -297,8 +367,18 @@ def invoke_langchain_structured_once(
     chain = prompt | structured_llm
 
     try:
+        formatted_msgs = prompt.format_messages(**prompt_inputs)
+        prompt_tokens_hint = estimate_tokens(
+            "\n".join(str(getattr(m, "content", "") or "") for m in formatted_msgs)
+        ) + 32
+    except Exception:  # noqa: BLE001
+        prompt_tokens_hint = 0
+
+    try:
         result = chain.invoke(prompt_inputs)
     except Exception as exc:
+        if is_fatal_cancellation_error(exc):
+            raise
         if _is_unsupported_json_schema_capability_error(exc) and callable(getattr(llm, "invoke", None)):
             if diagnostics_out is not None:
                 diagnostics_out["json_mode_fallback_attempts"] = (
@@ -327,9 +407,13 @@ def invoke_langchain_structured_once(
             provider_name=provider_name,
             model_name=model_name,
             diagnostics_out=diagnostics_out,
+            prompt_tokens_hint=prompt_tokens_hint,
         )
         if recovered is not None:
             return recovered
+
+        if "max completion tokens reached" in str(exc).lower():
+            raise
 
         if callable(getattr(llm, "invoke", None)):
             if diagnostics_out is not None:
@@ -466,6 +550,8 @@ def _invoke_raw_json_once(
         else:
             raw_response = llm.invoke(messages)
     except Exception as exc:
+        if is_fatal_cancellation_error(exc):
+            raise
         if is_invalid_schema_rejection(exc):
             raise
         if not is_json_validation_or_schema_error(exc):
@@ -542,6 +628,10 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     def known_models(self) -> tuple[str, ...]:
         """Return model identifiers supported/known by this provider."""
+
+    def fallback_models(self, current_model: str | None = None) -> tuple[str, ...]:
+        """Return optional provider-local fallback model identifiers in priority order."""
+        return ()
 
     @abstractmethod
     def get_model_spec(self, model_id: str) -> ModelSpec:

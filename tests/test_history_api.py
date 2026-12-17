@@ -9,7 +9,6 @@ from app.database.base import Base
 from app.database.session import get_db
 from app.main import app
 from app.models import Repository, User
-from app.services.auth_service import auth_service
 from app.services.github_service import github_services
 from app.services.review_history_service import review_history_service
 

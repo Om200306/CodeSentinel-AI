@@ -10,6 +10,7 @@ from app.services.test_runner import (
     prepare_python_test_code,
 )
 
+
 def test_runner_executes_generated_test():
 
     runner = PythonDockerTestRunner()

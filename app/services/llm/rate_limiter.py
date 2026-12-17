@@ -289,6 +289,7 @@ class DistributedLLMRateLimiter:
         self._mem_leases_global: dict[str, float] = {}
         self._mem_leases_prov: dict[str, dict[str, float]] = {}
         self._mem_leases_model: dict[str, dict[str, float]] = {}
+        self._mem_observed_limits: dict[str, tuple[float, int | None, int | None]] = {}
         self._lua_cache: dict[int, tuple[Any, Any, Any]] = {}
 
     def reset_memory(self) -> None:
@@ -302,6 +303,7 @@ class DistributedLLMRateLimiter:
             self._mem_leases_global.clear()
             self._mem_leases_prov.clear()
             self._mem_leases_model.clear()
+            self._mem_observed_limits.clear()
 
     def _use_redis(self) -> bool:
         return (settings.LLM_RATE_LIMIT_BACKEND or "redis").strip().lower() == "redis"
@@ -437,6 +439,90 @@ class DistributedLLMRateLimiter:
             except (TypeError, ValueError):
                 pass
 
+        obs_tpm: int | None = None
+        obs_rpm: int | None = None
+        for hdr_name in ("x-ratelimit-limit-tokens",):
+            raw_val = _get_hdr(hdr_name)
+            if raw_val is not None:
+                try:
+                    parsed_val = int(float(raw_val))
+                    if parsed_val > 0:
+                        obs_tpm = parsed_val
+                except (TypeError, ValueError):
+                    pass
+        for hdr_name in ("x-ratelimit-limit-requests",):
+            raw_val = _get_hdr(hdr_name)
+            if raw_val is not None:
+                try:
+                    parsed_val = int(float(raw_val))
+                    if parsed_val > 0:
+                        obs_rpm = parsed_val
+                except (TypeError, ValueError):
+                    pass
+        if obs_tpm is not None or obs_rpm is not None:
+            self._record_observed_limits(provider, quota_scope, obs_tpm, obs_rpm)
+
+    def _record_observed_limits(
+        self,
+        provider: str,
+        quota_scope: str,
+        obs_tpm: int | None,
+        obs_rpm: int | None,
+    ) -> None:
+        now = self._clock()
+        key = f"codesentinel:llm:obs_limits:{provider}:{quota_scope}"
+        payload = f"{obs_tpm or 0}:{obs_rpm or 0}"
+        if self._use_redis():
+            client = None
+            try:
+                client = self._redis_factory()
+                client.set(key, payload, ex=300)
+                return
+            except (RedisError, RuntimeError, ValueError):
+                pass
+            finally:
+                if client is not None:
+                    client.close()
+        with self._lock:
+            self._mem_observed_limits[f"{provider}:{quota_scope}"] = (now + 300.0, obs_tpm, obs_rpm)
+
+    def get_effective_limits(self, spec: ModelSpec) -> tuple[int, int]:
+        """Return (effective_tpm_limit, rpm_limit), incorporating observed provider headers if present."""
+        tpm_limit = spec.effective_tpm_limit
+        rpm_limit = max(1, int(spec.rpm_limit))
+        now = self._clock()
+        obs_tpm: int | None = None
+        obs_rpm: int | None = None
+        got_redis = False
+
+        if self._use_redis():
+            client = None
+            try:
+                client = self._redis_factory()
+                raw = client.get(f"codesentinel:llm:obs_limits:{spec.provider}:{spec.quota_scope}")
+                got_redis = True
+                if raw:
+                    t_s, _, r_s = str(raw).partition(":")
+                    obs_tpm = int(t_s) or None
+                    obs_rpm = int(r_s) or None
+            except (RedisError, RuntimeError, ValueError):
+                pass
+            finally:
+                if client is not None:
+                    client.close()
+        if not got_redis:
+            with self._lock:
+                entry = self._mem_observed_limits.get(f"{spec.provider}:{spec.quota_scope}")
+                if entry is not None and entry[0] > now:
+                    _, obs_tpm, obs_rpm = entry
+
+        if obs_tpm and obs_tpm > 0:
+            ratio = max(0.1, min(1.0, float(spec.safety_ratio)))
+            tpm_limit = max(500, int(obs_tpm * ratio))
+        if obs_rpm and obs_rpm > 0:
+            rpm_limit = max(1, obs_rpm)
+        return tpm_limit, rpm_limit
+
     def _has_active_model_leases(self, spec: ModelSpec) -> bool:
         now = self._clock()
         if self._use_redis():
@@ -505,8 +591,7 @@ class DistributedLLMRateLimiter:
         day_bucket = datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%d")
         req_id = uuid.uuid4().hex
         lease_ms = int((lease_ttl_seconds or (spec.timeout_seconds + 30.0)) * 1000)
-        tpm_limit = spec.effective_tpm_limit
-        rpm_limit = max(1, int(spec.rpm_limit))
+        tpm_limit, rpm_limit = self.get_effective_limits(spec)
         rpd_limit = int(spec.rpd_limit) if spec.rpd_limit else 0
         tpd_limit = int(spec.tpd_limit) if spec.tpd_limit else 0
         max_global = max(1, int(settings.LLM_MAX_CONCURRENT_REQUESTS))

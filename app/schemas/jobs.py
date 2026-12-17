@@ -12,6 +12,7 @@ class RepositoryReviewJobRequest(BaseModel):
     repo_name: str = Field(min_length=1, max_length=255)
     branch: str = Field(default="main", min_length=1, max_length=255)
     enable_multi_agent: bool = False
+    generate_tests: bool = True
 
     @field_validator("owner")
     @classmethod
@@ -34,6 +35,7 @@ class PullRequestReviewJobRequest(BaseModel):
     repo_name: str = Field(min_length=1, max_length=255)
     pull_number: int = Field(gt=0)
     enable_multi_agent: bool = False
+    generate_tests: bool = True
 
     @field_validator("owner")
     @classmethod

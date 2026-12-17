@@ -13,6 +13,7 @@ from app.services.llm.exceptions import (
     ClassifiedLLMError,
     LLMErrorCategory,
     classify_llm_error,
+    is_fatal_cancellation_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,8 @@ class RetryHandler:
                     rate_limit_sleep_seconds=rate_limit_sleep,
                 )
             except Exception as exc:
+                if is_fatal_cancellation_error(exc):
+                    raise
                 classified = classify_llm_error(exc, provider=provider, model=model)
                 if on_classified_error is not None:
                     on_classified_error(classified)

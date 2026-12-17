@@ -102,6 +102,8 @@ def _setup_manager(
     providers: dict[str, BaseLLMProvider],
 ) -> LLMManager:
     monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(settings, "SECURITY_AGENT_MODEL", "openai/gpt-oss-120b")
     monkeypatch.setattr(settings, "LLM_FALLBACK_ENABLED", True)
     monkeypatch.setattr(settings, "LLM_FALLBACK_PROVIDERS", "gemini,ollama")
     monkeypatch.setattr(settings, "LLM_RATE_LIMIT_BACKEND", "memory")

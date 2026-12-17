@@ -294,6 +294,7 @@ def test_code_analyzer_node_continues_after_single_file_failure(monkeypatch):
 
 def test_review_analyze_endpoint_handles_value_error_cleanly():
     from types import SimpleNamespace
+
     from app.api.dependencies import get_current_user
 
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(

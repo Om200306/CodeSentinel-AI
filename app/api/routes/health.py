@@ -57,6 +57,30 @@ def readiness_check(response: Response) -> dict[str, Any]:
             workers_ok = False
             checks["celery_workers"] = {"status": "down", "error": "Worker ping failed."}
 
+    try:
+        from app.services.llm.manager import llm_manager
+
+        prov_name = (settings.LLM_PROVIDER or "").strip().lower()
+        prov = llm_manager.get_provider(prov_name)
+        if prov is None:
+            checks["llm"] = {"status": "warning", "provider": prov_name, "detail": "Unsupported LLM_PROVIDER"}
+        elif not prov.is_configured():
+            checks["llm"] = {"status": "warning", "provider": prov_name, "detail": "LLM_API_KEY not configured"}
+        else:
+            model_id = (settings.LLM_MODEL or "").strip()
+            if model_id:
+                ok_mod, mod_reason = prov.validate_model(model_id)
+                checks["llm"] = {
+                    "status": "ok" if ok_mod else "warning",
+                    "provider": prov_name,
+                    "model": model_id,
+                    **({"detail": mod_reason} if not ok_mod and mod_reason else {}),
+                }
+            else:
+                checks["llm"] = {"status": "ok", "provider": prov_name}
+    except Exception:  # noqa: BLE001
+        checks["llm"] = {"status": "warning", "detail": "LLM validation check skipped."}
+
     all_ready = db_ok and redis_ok and workers_ok
     if not all_ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

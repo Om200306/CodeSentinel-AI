@@ -56,6 +56,9 @@ class Settings(BaseSettings):
 
     LLM_MODEL: str = ""
 
+    LLM_API_KEY: str = ""
+    LLM_BASE_URL: str = ""
+
     LLM_FALLBACK_ENABLED: bool = True
     LLM_FALLBACK_PROVIDERS: str = "gemini,ollama"
     LLM_PRIVATE_REPO_ALLOWED_PROVIDERS: str = "groq,ollama"
@@ -83,14 +86,14 @@ class Settings(BaseSettings):
 
     OPENAI_MODEL: str = "gpt-4o-mini"
 
-    # Agent-specific model routing (configurable per agent)
-    SECURITY_AGENT_MODEL: str = "openai/gpt-oss-120b"
-    BUG_DETECTION_AGENT_MODEL: str = "openai/gpt-oss-120b"
-    PERFORMANCE_AGENT_MODEL: str = "openai/gpt-oss-20b"
-    ARCHITECTURE_AGENT_MODEL: str = "openai/gpt-oss-20b"
-    TEST_GENERATOR_AGENT_MODEL: str = "openai/gpt-oss-20b"
-    REPORT_GENERATOR_AGENT_MODEL: str = "openai/gpt-oss-20b"
-    GENERAL_REVIEW_AGENT_MODEL: str = "openai/gpt-oss-20b"
+    # Optional per-agent overrides; empty defaults ensure all nodes use LLM_MODEL
+    SECURITY_AGENT_MODEL: str = ""
+    BUG_DETECTION_AGENT_MODEL: str = ""
+    PERFORMANCE_AGENT_MODEL: str = ""
+    ARCHITECTURE_AGENT_MODEL: str = ""
+    TEST_GENERATOR_AGENT_MODEL: str = ""
+    REPORT_GENERATOR_AGENT_MODEL: str = ""
+    GENERAL_REVIEW_AGENT_MODEL: str = ""
 
     # Optional JSON override mapping model_id -> {tpm_limit, rpm_limit, tpd_limit, rpd_limit, max_input_tokens, max_output_tokens, max_concurrency, timeout_seconds, quota_group}
     LLM_MODEL_LIMITS_JSON: str = ""
@@ -100,9 +103,9 @@ class Settings(BaseSettings):
     LLM_RATE_LIMIT_BACKEND: str = "redis"
     LLM_TPM_LIMIT: int = 8000
     LLM_RPM_LIMIT: int = 30
-    LLM_MAX_INPUT_TOKENS: int = 4000
-    LLM_MAX_OUTPUT_TOKENS: int = 1500
-    LLM_OUTPUT_TOKEN_RESERVE: int = 1500
+    LLM_MAX_INPUT_TOKENS: int = 0
+    LLM_MAX_OUTPUT_TOKENS: int = 0
+    LLM_OUTPUT_TOKEN_RESERVE: int = 0
     LLM_CHUNK_OVERLAP_LINES: int = 10
     LLM_MAX_CONCURRENT_REQUESTS: int = 4
     LLM_PROVIDER_MAX_CONCURRENT_REQUESTS: int = 4
@@ -149,13 +152,17 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: str | None = None
     VECTOR_STORE_PROVIDER: str = "postgres"
-    EMBEDDING_PROVIDER: str = "ollama"
-    EMBEDDING_MODEL: str = "nomic-embed-text:latest"
+    EMBEDDING_PROVIDER: str = "auto"
+    EMBEDDING_MODEL: str = ""
+    EMBEDDING_API_KEY: str = ""
     EMBEDDING_REQUEST_TIMEOUT_SECONDS: float = 30.0
     EMBEDDING_BATCH_SIZE: int = 16
     RAG_ENABLED: bool = True
     RAG_INDEXING_TIMEOUT_SECONDS: float = 60.0
     RAG_TOP_K: int = 8
+    TEST_GENERATION_ENABLED: bool = True
+    TEST_GEN_MAX_FILES: int = 6
+    TEST_GEN_MAX_BATCHES: int = 4
     GROQ_MODEL_CACHE_TTL_SECONDS: int = 300
 
     @property
@@ -211,8 +218,45 @@ class Settings(BaseSettings):
             if name.strip()
         }
 
+    def resolve_llm_api_key(self, provider_name: str) -> str:
+        """Resolve API key for a provider, preferring unified LLM_API_KEY for LLM_PROVIDER."""
+        norm = (provider_name or "").strip().lower()
+        primary = (self.LLM_PROVIDER or "").strip().lower()
+        unified = (self.LLM_API_KEY or "").strip()
+        if unified and norm == primary:
+            return unified
+        if norm == "groq":
+            return (self.GROQ_API_KEY or "").strip()
+        if norm == "gemini":
+            return (self.GEMINI_API_KEY or "").strip()
+        if norm == "openai":
+            return (self.OPENAI_API_KEY or "").strip()
+        return ""
+
+    def resolve_embedding_api_key(self, provider_name: str) -> str:
+        """Resolve API key for embedding provider, falling back to LLM_API_KEY when same provider."""
+        norm = (provider_name or "").strip().lower()
+        explicit = (self.EMBEDDING_API_KEY or "").strip()
+        if explicit:
+            return explicit
+        primary = (self.LLM_PROVIDER or "").strip().lower()
+        if norm == primary and (self.LLM_API_KEY or "").strip():
+            return self.LLM_API_KEY.strip()
+        if norm == "openai":
+            return (self.OPENAI_API_KEY or "").strip()
+        if norm == "gemini":
+            return (self.GEMINI_API_KEY or "").strip()
+        return ""
+
     @property
     def effective_groq_model(self) -> str:
+        if (
+            (self.LLM_PROVIDER or "").strip().lower() == "groq"
+            and self.LLM_MODEL
+            and self.LLM_MODEL.strip()
+            and ":" not in self.LLM_MODEL
+        ):
+            return self.LLM_MODEL.strip()
         if self.GROQ_MODEL and self.GROQ_MODEL.strip():
             return self.GROQ_MODEL.strip()
         if self.LLM_MODEL and self.LLM_MODEL.strip() and ":" not in self.LLM_MODEL:

@@ -127,17 +127,23 @@ class GeminiProvider(BaseLLMProvider):
     def __init__(self, *, http_transport: httpx.BaseTransport | None = None) -> None:
         self._http_transport = http_transport
 
+    def _api_key(self) -> str:
+        return settings.resolve_llm_api_key(self.provider_name)
+
     def is_configured(self) -> bool:
-        return bool((settings.GEMINI_API_KEY or "").strip())
+        return bool(self._api_key())
 
     def credential_fingerprint(self) -> str:
-        key = (settings.GEMINI_API_KEY or "").strip()
+        key = self._api_key()
         if not key:
             return "unconfigured"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
     def known_models(self) -> tuple[str, ...]:
         return tuple(_GEMINI_MODEL_CATALOG.keys())
+
+    def fallback_models(self, current_model: str | None = None) -> tuple[str, ...]:
+        return ("gemini-2.5-flash", "gemini-2.5-flash-lite")
 
     def validate_model(self, model_id: str) -> tuple[bool, str | None]:
         cleaned = (model_id or "").strip()
@@ -150,12 +156,17 @@ class GeminiProvider(BaseLLMProvider):
     def get_model_spec(self, model_id: str) -> ModelSpec:
         cleaned = (model_id or "").strip() or settings.GEMINI_MODEL or "gemini-2.5-flash"
         profile = _GEMINI_MODEL_CATALOG.get(cleaned, {})
+        cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+        cfg_out = int(settings.LLM_MAX_OUTPUT_TOKENS or 0)
+        is_reasoning = "2.5" in cleaned.lower()
         spec = ModelSpec(
             provider=self.provider_name,
             model_id=cleaned,
             context_window=int(profile.get("context_window", 1048576)),
-            max_input_tokens=max(400, int(settings.LLM_MAX_INPUT_TOKENS)),
-            max_output_tokens=max(200, int(settings.LLM_MAX_OUTPUT_TOKENS)),
+            max_input_tokens=max(400, cfg_in if cfg_in > 0 else int(profile.get("max_input_tokens", 12000))),
+            max_output_tokens=max(200, cfg_out if cfg_out > 0 else int(profile.get("max_output_tokens", 4000))),
+            is_reasoning_model=is_reasoning,
+            reasoning_reserve_tokens=1000 if is_reasoning else 0,
             tpm_limit=int(profile.get("tpm_limit", settings.GEMINI_TPM_LIMIT)),
             rpm_limit=int(profile.get("rpm_limit", settings.GEMINI_RPM_LIMIT)),
             rpd_limit=profile.get("rpd_limit"),
@@ -179,14 +190,14 @@ class GeminiProvider(BaseLLMProvider):
         timeout_seconds: float | None = None,
     ) -> Any:
         if not self.is_configured():
-            raise ValueError("GEMINI_API_KEY is not configured")
+            raise ValueError("LLM_API_KEY / GEMINI_API_KEY is not configured")
         spec = self.get_model_spec(model_id)
         try:
             from langchain_google_genai import ChatGoogleGenerativeAI  # type: ignore[import-not-found]
 
             return ChatGoogleGenerativeAI(
                 model=spec.model_id,
-                google_api_key=settings.GEMINI_API_KEY,
+                google_api_key=self._api_key(),
                 temperature=0.2,
                 max_output_tokens=int(max_output_tokens or spec.max_output_tokens),
                 timeout=float(timeout_seconds or spec.timeout_seconds),
@@ -257,7 +268,7 @@ class GeminiProvider(BaseLLMProvider):
                 url,
                 headers={
                     "Content-Type": "application/json",
-                    "x-goog-api-key": settings.GEMINI_API_KEY,
+                    "x-goog-api-key": self._api_key(),
                 },
                 json=payload,
             )
@@ -351,11 +362,11 @@ class GeminiProvider(BaseLLMProvider):
         response_headers_out: dict[str, str] | None = None,
     ) -> tuple[T, list[str], dict[str, int] | None]:
         if not self.is_configured():
-            raise ValueError("GEMINI_API_KEY is not configured")
+            raise ValueError("LLM_API_KEY / GEMINI_API_KEY is not configured")
 
         spec = self.get_model_spec(model_id)
         timeout = float(timeout_seconds or spec.timeout_seconds)
-        out_tokens = int(max_output_tokens or spec.max_output_tokens)
+        out_tokens = int(max_output_tokens or spec.effective_max_output_tokens)
         messages = prompt.format_messages(**prompt_inputs)
         payload = self._build_payload(messages, schema, max_output_tokens=out_tokens)
 

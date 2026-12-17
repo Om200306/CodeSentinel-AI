@@ -14,6 +14,30 @@ from typing import Any, TypeVar
 from app.config import settings
 from app.core.security import redact_secrets
 
+try:
+    from celery.exceptions import SoftTimeLimitExceeded as _SoftTimeLimitExceeded
+    from celery.exceptions import TimeLimitExceeded as _TimeLimitExceeded
+except ImportError:  # pragma: no cover
+    class _SoftTimeLimitExceeded(Exception):
+        pass
+
+    class _TimeLimitExceeded(Exception):
+        pass
+
+
+def _is_fatal_cancellation(exc: BaseException) -> bool:
+    import asyncio
+    return isinstance(
+        exc,
+        (
+            _SoftTimeLimitExceeded,
+            _TimeLimitExceeded,
+            KeyboardInterrupt,
+            SystemExit,
+            asyncio.CancelledError,
+        ),
+    )
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -72,10 +96,10 @@ def get_effective_input_budget(
     model_tpm_limit: int | None = None,
     model_output_reserve: int | None = None,
 ) -> int:
-    """Compute per-request input token budget from configurable TPM/input limits."""
-    tpm_limit = max(1000, int(model_tpm_limit or settings.LLM_TPM_LIMIT))
-    output_reserve = max(200, int(model_output_reserve or settings.LLM_OUTPUT_TOKEN_RESERVE))
-    configured_max_input = max(400, int(model_max_input or settings.LLM_MAX_INPUT_TOKENS))
+    """Compute per-request input token budget from ModelSpec and TPM/input limits."""
+    tpm_limit = max(1000, int(model_tpm_limit or settings.LLM_TPM_LIMIT or 8000))
+    output_reserve = max(200, int(model_output_reserve or settings.LLM_OUTPUT_TOKEN_RESERVE or 1500))
+    configured_max_input = max(400, int(model_max_input or settings.LLM_MAX_INPUT_TOKENS or 4000))
 
     tpm_input_cap = max(400, tpm_limit - output_reserve)
     effective_cap = min(configured_max_input, tpm_input_cap)
@@ -741,6 +765,8 @@ def invoke_with_retry(
             with llm_rate_limiter.slot(sleep_fn=sleep_fn):
                 return fn()
         except Exception as exc:
+            if _is_fatal_cancellation(exc):
+                raise
             retryable = _is_retryable_llm_error(exc)
             if not retryable or attempt >= retries:
                 logger.error(

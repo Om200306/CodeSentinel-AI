@@ -21,7 +21,8 @@ from app.agents.token_budget import (
 from app.config import settings
 from app.core.security import redact_secrets
 from app.schemas.agent import GeneratedTest, TestGenerationResult
-from app.services.llm.manager import llm_manager
+from app.services.llm.exceptions import is_fatal_cancellation_error
+from app.services.llm.manager import get_job_deadline, llm_manager
 from app.services.test_runner import (
     normalize_python_test_code,
     strip_markdown_code_fences,
@@ -140,6 +141,74 @@ def _build_batch_ai_review_context(
     return context
 
 
+def _is_existing_test_path(path: str) -> bool:
+    norm = path.replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    if any(part in {"tests", "test", "__tests__", "spec", "specs"} for part in parts[:-1]):
+        return True
+    name = parts[-1] if parts else ""
+    return name.startswith("test_") or name.endswith((
+        "_test.py",
+        ".test.js",
+        ".test.jsx",
+        ".test.ts",
+        ".test.tsx",
+        ".spec.js",
+        ".spec.ts",
+        ".spec.tsx",
+    ))
+
+
+def _is_low_priority_asset_or_migration(path: str) -> bool:
+    norm = path.replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    if any(part in {"migrations", "alembic", "public", "static", "assets"} for part in parts[:-1]):
+        return True
+    name = parts[-1] if parts else ""
+    return name in {"__init__.py", "setup.py", "manage.py"} or name.endswith((".config.js", ".config.ts", ".config.mjs"))
+
+
+def select_files_for_test_generation(
+    ordered_files: list[dict[str, Any]],
+    *,
+    ai_review: dict[str, Any] | None = None,
+    static_findings: list[dict[str, Any]] | None = None,
+    focus_files: list[str] | None = None,
+    max_files: int | None = None,
+) -> list[dict[str, Any]]:
+    """Filter out existing tests/low-value files and prioritize finding-bearing modules."""
+    focus_set = {f for f in (focus_files or []) if f}
+    finding_files: set[str] = set()
+    for f in static_findings or []:
+        if f.get("file_path"):
+            finding_files.add(str(f["file_path"]))
+    for f in (ai_review or {}).get("findings") or []:
+        if f.get("file_path"):
+            finding_files.add(str(f["file_path"]))
+
+    candidates: list[dict[str, Any]] = []
+    for entry in ordered_files:
+        path = str(entry.get("file_path") or "")
+        if not path or _is_existing_test_path(path):
+            continue
+        if _is_low_priority_asset_or_migration(path) and path not in focus_set and path not in finding_files:
+            continue
+        candidates.append(entry)
+
+    if not candidates:
+        candidates = [e for e in ordered_files if not _is_existing_test_path(str(e.get("file_path") or ""))]
+
+    candidates.sort(
+        key=lambda e: (
+            1 if str(e.get("file_path") or "") in focus_set else 0,
+            1 if str(e.get("file_path") or "") in finding_files else 0,
+        ),
+        reverse=True,
+    )
+    cap = int(settings.TEST_GEN_MAX_FILES if max_files is None else max_files)
+    return candidates[:cap] if cap > 0 else candidates
+
+
 def _deduplicate_generated_tests(tests: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[str, str]] = set()
     deduped: list[dict[str, Any]] = []
@@ -164,6 +233,8 @@ def test_generator_node(state: CodeReviewState):
 
     if not raw_files or state.get("use_llm") is False:
         return {"generated_tests": []}
+    if not state.get("generate_tests", settings.TEST_GENERATION_ENABLED):
+        return {"generated_tests": []}
 
     reviewable_files, _ = filter_reviewable_files(raw_files)
     if not reviewable_files:
@@ -174,13 +245,34 @@ def test_generator_node(state: CodeReviewState):
         focus_files=state.get("focus_files"),
         static_findings=state.get("static_findings"),
     )
+    if llm is None:
+        ordered_files = select_files_for_test_generation(
+            ordered_files,
+            ai_review=ai_review,
+            static_findings=state.get("static_findings"),
+            focus_files=state.get("focus_files"),
+        )
+    if not ordered_files:
+        return {"generated_tests": []}
 
     spec = llm_manager.get_model_spec(agent_name="TestGeneratorAgent") if llm is None else None
+    cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+    cfg_out = int(settings.LLM_OUTPUT_TOKEN_RESERVE or 0)
+    m_in = (
+        min(spec.max_input_tokens, cfg_in)
+        if (spec and cfg_in > 0)
+        else (spec.max_input_tokens if spec else (cfg_in if cfg_in > 0 else None))
+    )
+    m_out = (
+        min(spec.max_output_tokens, cfg_out)
+        if (spec and cfg_out > 0)
+        else (spec.max_output_tokens if spec else (cfg_out if cfg_out > 0 else None))
+    )
     input_budget = get_effective_input_budget(
         reserved_prompt_tokens=_PROMPT_OVERHEAD_TOKENS,
-        model_max_input=min(spec.max_input_tokens, int(settings.LLM_MAX_INPUT_TOKENS)) if spec else None,
+        model_max_input=m_in,
         model_tpm_limit=spec.effective_tpm_limit if spec else None,
-        model_output_reserve=min(spec.max_output_tokens, int(settings.LLM_OUTPUT_TOKEN_RESERVE)) if spec else None,
+        model_output_reserve=m_out,
     )
     ai_review_budget = max(150, input_budget // 4)
     code_budget = max(250, input_budget - ai_review_budget)
@@ -190,6 +282,9 @@ def test_generator_node(state: CodeReviewState):
         max_batch_tokens=code_budget,
         per_item_overhead_tokens=45,
     )
+    batch_cap = int(settings.TEST_GEN_MAX_BATCHES or 0)
+    if llm is None and batch_cap > 0 and len(batches) > batch_cap:
+        batches = batches[:batch_cap]
 
     collected_tests: list[dict[str, Any]] = []
     batch_delay = max(0.0, float(settings.LLM_BATCH_DELAY_SECONDS))
@@ -197,7 +292,13 @@ def test_generator_node(state: CodeReviewState):
     allowed_providers = state.get("allowed_llm_providers")
     telemetry_entries: list[dict[str, Any]] = []
 
+    job_deadline = state.get("job_deadline_monotonic") or get_job_deadline()
     for batch_idx, batch_chunks in enumerate(batches, start=1):
+        if job_deadline is not None and (job_deadline - time.monotonic()) < 15.0:
+            errors.append(
+                f"Test generation warning: stopped at batch {batch_idx}/{len(batches)} due to remaining job deadline."
+            )
+            break
         if batch_idx > 1 and batch_delay > 0:
             time.sleep(batch_delay)
 
@@ -292,7 +393,9 @@ def test_generator_node(state: CodeReviewState):
             for test in result.generated_tests:
                 collected_tests.append(_normalize_generated_test(test).model_dump())
 
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
+            if is_fatal_cancellation_error(error):
+                raise
             logger.error(
                 "Test generation batch %d/%d failed (est_prompt_tokens=%d, files=%s): %s",
                 batch_idx,

@@ -89,23 +89,43 @@ class ModelRouter:
     def resolve_agent_primary_model(self, agent_name: str | None, provider_name: str) -> str:
         """Determine the configured primary model ID for a logical agent and provider."""
         norm_provider = (provider_name or "").strip().lower()
+        global_primary = (settings.LLM_PROVIDER or "").strip().lower()
+        global_model = (settings.LLM_MODEL or "").strip()
+
+        def _is_compatible(mod: str) -> bool:
+            if norm_provider in {"groq", "openai"} and ":" in mod:
+                return False
+            return not (norm_provider == "gemini" and ("/" in mod or ":" in mod))
+
+        if agent_name and agent_name in _AGENT_SETTING_ATTRS:
+            override = str(getattr(settings, _AGENT_SETTING_ATTRS[agent_name], "") or "").strip()
+            if override:
+                if ":" in override and override.split(":", 1)[0].strip().lower() in self._providers:
+                    ov_prov, ov_mod = override.split(":", 1)
+                    if ov_prov.strip().lower() == norm_provider and ov_mod.strip():
+                        return ov_mod.strip()
+                elif _is_compatible(override) and (
+                    norm_provider == global_primary or (norm_provider == "groq" and ":" not in override)
+                ):
+                    return override
+
+        if norm_provider == global_primary and global_model:
+            incompatible_syntax = (
+                (norm_provider in {"groq", "openai"} and ":" in global_model)
+                or (norm_provider == "gemini" and ("/" in global_model or ":" in global_model))
+            )
+            if not incompatible_syntax:
+                return global_model
+
         if norm_provider == "groq":
-            if agent_name and agent_name in _AGENT_SETTING_ATTRS:
-                configured = str(getattr(settings, _AGENT_SETTING_ATTRS[agent_name], "") or "").strip()
-                if configured:
-                    return configured
             return settings.effective_groq_model
         if norm_provider == "gemini":
             return (settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
         if norm_provider == "ollama":
-            if settings.LLM_PROVIDER.strip().lower() == "ollama" and settings.LLM_MODEL.strip():
-                return settings.LLM_MODEL.strip()
-            return (settings.OLLAMA_MODEL or settings.LLM_MODEL or "qwen3:1.7b").strip()
+            return (settings.OLLAMA_MODEL or global_model or "qwen3:1.7b").strip()
         if norm_provider == "openai":
-            if settings.LLM_PROVIDER.strip().lower() == "openai" and settings.LLM_MODEL.strip():
-                return settings.LLM_MODEL.strip()
             return (settings.OPENAI_MODEL or "gpt-4o-mini").strip()
-        return (settings.LLM_MODEL or "").strip()
+        return global_model
 
     def _build_raw_route_plan(
         self,
@@ -142,7 +162,12 @@ class ModelRouter:
             for mod in fallback_models:
                 _add(chosen_primary, mod, True)
 
-        if chosen_primary == "groq":
+        primary_adapter = self.get_provider(chosen_primary)
+        local_alts = primary_adapter.fallback_models(chosen_model) if primary_adapter is not None else ()
+        if local_alts:
+            for alt in local_alts:
+                _add(chosen_primary, alt, True)
+        elif chosen_primary == "groq":
             default_groq = settings.effective_groq_model
             if default_groq != chosen_model:
                 _add("groq", default_groq, True)
@@ -155,8 +180,10 @@ class ModelRouter:
                 continue
             fb_model = self.resolve_agent_primary_model(agent_name, fb_provider)
             _add(fb_provider, fb_model, True)
-            if fb_provider == "gemini" and fb_model != "gemini-2.5-flash-lite":
-                _add("gemini", "gemini-2.5-flash-lite", True)
+            fb_adapter = self.get_provider(fb_provider)
+            if fb_adapter is not None:
+                for alt in fb_adapter.fallback_models(fb_model):
+                    _add(fb_provider, alt, True)
 
         return plan
 
@@ -272,5 +299,10 @@ class ModelRouter:
                     )
                     remaining = [c for c in eligible if c not in ready_alts]
                     eligible = [*ready_alts, *remaining]
+                else:
+                    # All candidates are under pressure: order by shortest cooldown, then most TPM headroom.
+                    eligible.sort(
+                        key=lambda c: (round(c.cooldown_remaining, 2), -c.headroom_tpm, c.is_fallback)
+                    )
 
         return eligible, skipped

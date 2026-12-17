@@ -5,6 +5,7 @@ from app.agents.token_budget import filter_reviewable_files
 from app.services.analyzers.eslint_config import eslint_repo_context
 from app.services.analyzers.subprocess_utils import AnalyzerExecutionError
 from app.services.code_analysis_service import code_analyzer
+from app.services.llm.exceptions import is_fatal_cancellation_error
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,9 @@ def code_analyzer_node(state: CodeReviewState) -> dict:
 
                 all_findings.extend(result.get("findings", []))
 
-            except Exception as error:  # noqa: BLE001
+            except Exception as error:
+                if is_fatal_cancellation_error(error):
+                    raise
                 if isinstance(error, AnalyzerExecutionError) and error.error_kind in {
                     "missing_tool",
                     "config_error",

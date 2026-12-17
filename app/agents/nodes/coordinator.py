@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from typing import Any
 
@@ -6,17 +7,22 @@ from langchain_core.runnables import RunnableConfig
 
 from app.agents.state import CodeReviewState
 from app.agents.token_budget import (
+    build_token_batches,
     deduplicate_ai_findings,
     deduplicate_optimizations,
     deduplicate_rag_chunks,
     filter_reviewable_files,
+    get_effective_input_budget,
     merge_overall_risk,
+    prioritize_files_for_review,
 )
 from app.config import settings
 from app.schemas.multi_agent import AgentTelemetryItem, RemediationStep
 from app.schemas.repository_context import RepositoryContext
 from app.schemas.review_memory import MemoryRevalidationSummary
 from app.services.cross_file_analyzer import cross_file_analyzer
+from app.services.llm.exceptions import is_fatal_cancellation_error
+from app.services.llm.manager import llm_manager
 from app.services.rag_service import rag_service
 from app.services.repository_context_service import repository_context_service
 from app.services.review_memory_service import review_memory_service
@@ -94,7 +100,9 @@ def coordinator_prepare_node(
                 "status": "ok" if retrieved_chunks else "empty_non_rag",
                 "retrieved_chunks": len(retrieved_chunks),
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            if is_fatal_cancellation_error(exc):
+                raise
             logger.warning("RAG retrieval skipped during coordinator_prepare: %s", exc)
             rag_status = {
                 "status": "fallback_non_rag",
@@ -124,8 +132,41 @@ def coordinator_prepare_node(
                 query=" ".join(focus_files[:5]),
             )
             memory_summary_dict = mem_summary.model_dump(mode="json")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            if is_fatal_cancellation_error(exc):
+                raise
             logger.warning("Review memory retrieval skipped: %s", exc)
+
+    prepared_batches: list[list[dict[str, Any]]] = []
+    if files and state.get("use_llm", False):
+        try:
+            spec = llm_manager.get_model_spec()
+            cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+            cfg_out = int(settings.LLM_OUTPUT_TOKEN_RESERVE or 0)
+            m_in = (
+                min(spec.max_input_tokens, cfg_in)
+                if (spec and cfg_in > 0)
+                else (spec.max_input_tokens if spec else (cfg_in if cfg_in > 0 else None))
+            )
+            m_out = (
+                min(spec.max_output_tokens, cfg_out)
+                if (spec and cfg_out > 0)
+                else (spec.max_output_tokens if spec else (cfg_out if cfg_out > 0 else None))
+            )
+            budget = get_effective_input_budget(
+                reserved_prompt_tokens=900,
+                model_max_input=m_in,
+                model_tpm_limit=spec.effective_tpm_limit if spec else None,
+                model_output_reserve=m_out,
+            )
+            ordered = prioritize_files_for_review(
+                files,
+                focus_files=state.get("focus_files"),
+                static_findings=(state.get("static_findings") or []) + cross_file_dicts,
+            )
+            prepared_batches = build_token_batches(ordered[:8], max_batch_tokens=budget)[:2]
+        except Exception:  # noqa: BLE001
+            prepared_batches = []
 
     return {
         "repository_context": ctx.model_dump(),
@@ -138,7 +179,70 @@ def coordinator_prepare_node(
         "memory_summary": memory_summary_dict or {},
         "rag_status": rag_status,
         "skipped_files": existing_skipped,
+        "prepared_specialist_batches": prepared_batches,
     }
+
+
+_JS_NUMBER_COERCE_RE = re.compile(r"\b(Number|parseFloat|parseInt)\s*\([^)]*\)", re.IGNORECASE)
+
+
+def _is_known_semantic_false_positive(finding: dict[str, Any]) -> bool:
+    """Detect deterministic language-semantic hallucinations (e.g., JS Number(x).toFixed() TypeError)."""
+    file_path = str(finding.get("file_path") or "").lower()
+    if not file_path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")):
+        return False
+    combined = " ".join(
+        str(finding.get(k) or "")
+        for k in ("title", "description", "evidence")
+    )
+    lowered = combined.lower()
+    return bool(
+        "typeerror" in lowered
+        and _JS_NUMBER_COERCE_RE.search(combined)
+        and any(m in lowered for m in (".tofixed", ".toprecision", ".toexponential", ".tostring"))
+    )
+
+
+def verify_ai_findings(
+    findings: list[dict[str, Any]],
+    files: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Filter deterministic false positives and ground line numbers & evidence against source files."""
+    if not findings:
+        return []
+    files_by_path = {
+        str(f.get("file_path") or ""): str(f.get("content") or "")
+        for f in (files or [])
+        if f.get("file_path")
+    }
+    verified: list[dict[str, Any]] = []
+    for raw in findings:
+        item = dict(raw)
+        fpath = str(item.get("file_path") or "")
+        if files_by_path and fpath not in files_by_path:
+            continue
+        if _is_known_semantic_false_positive(item):
+            continue
+
+        content = files_by_path.get(fpath)
+        if isinstance(content, str) and content:
+            lines = content.splitlines()
+            line_no = item.get("line")
+            if isinstance(line_no, int) and (line_no < 1 or line_no > max(1, len(lines))):
+                item["line"] = None
+
+            evidence = str(item.get("evidence") or "").strip()
+            if len(evidence) >= 8:
+                ev_tokens = [
+                    tok.strip()
+                    for tok in evidence.splitlines()
+                    if len(tok.strip()) >= 6
+                ] or [evidence]
+                if not any(tok in content for tok in ev_tokens):
+                    conf = float(item.get("confidence") or 0.5)
+                    item["confidence"] = round(min(conf, 0.45), 2)
+        verified.append(item)
+    return verified
 
 
 def _resolve_finding_conflicts(
@@ -281,7 +385,8 @@ def coordinator_merge_node(state: CodeReviewState) -> dict[str, Any]:
             ).model_dump()
         )
 
-    resolved_findings, conflicts_resolved = _resolve_finding_conflicts(raw_findings)
+    verified_findings = verify_ai_findings(raw_findings, state.get("files"))
+    resolved_findings, conflicts_resolved = _resolve_finding_conflicts(verified_findings)
 
     # Apply ReviewMemory filtering (suppress dismissed) & recurrence tagging
     mem_raw = state.get("memory_summary") or {}

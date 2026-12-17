@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover - fallback when redis package is absent
 
 from app.agents.graph import run_review_workflow
 from app.celery_app import celery_app
+from app.config import settings
 from app.core.logging import log_context, set_log_context
 from app.core.metrics import metrics_registry
 from app.database.session import SessionLocal
@@ -25,6 +26,8 @@ from app.services.job_service import (
     TERMINAL_JOB_STATUSES,
     job_service,
 )
+from app.services.llm.exceptions import is_fatal_cancellation_error
+from app.services.llm.manager import job_deadline_scope
 from app.services.llm.token_tracker import track_llm_usage_scope
 from app.services.pr_analysis_service import analysis_service
 from app.services.pr_review_service import fetch_pull_request
@@ -171,6 +174,8 @@ def _handle_task_exception(
     name="codesentinel.tasks.repository_review",
     bind=True,
     max_retries=3,
+    soft_time_limit=600,
+    time_limit=660,
 )
 def repository_review_task(
     self,
@@ -180,6 +185,7 @@ def repository_review_task(
     branch: str = "main",
     user_id: int,
     enable_multi_agent: bool = False,
+    generate_tests: bool = True,
 ) -> dict[str, Any]:
     """Run an asynchronous code review on a repository branch and save to PostgreSQL."""
     task_id = str(self.request.id or "")
@@ -197,6 +203,7 @@ def repository_review_task(
                 branch=branch,
                 user_id=user_id,
                 enable_multi_agent=enable_multi_agent,
+                generate_tests=generate_tests,
                 started=started,
             )
         finally:
@@ -214,6 +221,7 @@ def _execute_repository_review_task(
     user_id: int,
     enable_multi_agent: bool,
     started: float,
+    generate_tests: bool = True,
 ) -> dict[str, Any]:
     current_stage = "Initializing review"
     self = task
@@ -263,9 +271,17 @@ def _execute_repository_review_task(
             commit_sha = branch_info.commit.sha
             source_files = github_services.get_source_file(owner, repo_name, branch)
 
+        soft_limit = float(
+            getattr(task, "soft_time_limit", None)
+            or settings.CELERY_TASK_SOFT_TIME_LIMIT
+            or 300
+        )
+        job_deadline = started + max(30.0, soft_limit - 20.0)
         initial_state = {
             "files": source_files,
             "is_private": bool(getattr(repo, "private", False)),
+            "generate_tests": generate_tests,
+            "job_deadline_monotonic": job_deadline,
             "static_findings": [],
             "security_findings": [],
             "bug_findings": [],
@@ -300,7 +316,9 @@ def _execute_repository_review_task(
                     repository_id=repository.id,
                     db=db,
                 )
-            except Exception as rag_exc:  # noqa: BLE001
+            except Exception as rag_exc:
+                if is_fatal_cancellation_error(rag_exc):
+                    raise
                 logger.warning("RAG indexing skipped for %s: %s", repository.full_name, rag_exc)
                 initial_state["rag_status"] = {
                     "status": "fallback_non_rag",
@@ -308,7 +326,7 @@ def _execute_repository_review_task(
                     "reason": str(rag_exc)[:200],
                 }
 
-        with track_llm_usage_scope() as llm_acc:
+        with track_llm_usage_scope() as llm_acc, job_deadline_scope(job_deadline):
             workflow_result = (
                 run_review_workflow(
                     initial_state=initial_state,

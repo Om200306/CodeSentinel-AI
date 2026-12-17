@@ -514,6 +514,7 @@ class RAGService:
         top_k: int | None = None,
         db: Session | None = None,
         repository_id: int | None = None,
+        allow_latest_commit_fallback: bool = False,
     ) -> list[RetrievedCodeChunk]:
         """Perform semantic code search scoped to (repository_name, commit_sha) and repository_id."""
         limit = top_k or settings.RAG_TOP_K
@@ -523,6 +524,20 @@ class RAGService:
             db=db,
             repository_id=repository_id,
         )
+        if not chunks and allow_latest_commit_fallback and db is not None:
+            latest_sha = db.scalar(
+                select(CodeChunk.commit_sha)
+                .where(CodeChunk.repository_name == repository_name)
+                .order_by(CodeChunk.created_at.desc(), CodeChunk.id.desc())
+                .limit(1)
+            )
+            if latest_sha and latest_sha != commit_sha:
+                chunks = self._store.get_commit_chunks(
+                    repository_name,
+                    latest_sha,
+                    db=db,
+                    repository_id=repository_id,
+                )
         if not chunks:
             return []
 
@@ -581,6 +596,7 @@ class RAGService:
             top_k=max(top_k * 2, 16),
             db=db,
             repository_id=repository_id,
+            allow_latest_commit_fallback=True,
         )
         for item in candidates:
             if item.file_path in related_paths:
