@@ -511,6 +511,8 @@ def test_repository_review_task_does_not_mark_incomplete_ai_review_as_successful
 
 def test_complete_celery_repository_review_workflow_end_to_end(db_setup, monkeypatch):
     """Verify full Celery repository_review_task through real LangGraph + ESLint 10 + AI batches."""
+    from langchain_core.runnables import RunnableLambda
+
     from app.agents.nodes import ai_reviewer, test_executor, test_generator
     from app.config import settings
     from app.schemas.agent import (
@@ -519,7 +521,6 @@ def test_complete_celery_repository_review_workflow_end_to_end(db_setup, monkeyp
         GeneratedTest,
         TestGenerationResult,
     )
-    from langchain_core.runnables import RunnableLambda
 
     session_local, user = db_setup
     task_id = "repo-e2e-task-1"

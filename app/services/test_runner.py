@@ -305,7 +305,7 @@ class PythonDockerTestRunner:
             content = file.get("content", "")
 
             if not isinstance(content, str):
-                raise ValueError("Invalid source content.")
+                raise TypeError("Invalid source content.")
 
             size = len(content.encode("utf-8"))
 
@@ -321,7 +321,7 @@ class PythonDockerTestRunner:
             code = test.get("test_code", "")
 
             if not isinstance(code, str):
-                raise ValueError("Invalid generated test code.")
+                raise TypeError("Invalid generated test code.")
 
             if len(code.encode("utf-8")) > MAX_TEST_CODE_SIZE:
                 raise ValueError("Generated test is too large.")

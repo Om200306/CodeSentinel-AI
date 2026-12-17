@@ -540,6 +540,7 @@ def test_test_generator_node_batches_large_repo_and_preserves_batch_errors(monke
 def test_strict_json_schema_validation_for_groq_gpt_oss_20b(monkeypatch):
     """Strict JSON Schema has all properties required, additionalProperties=false, nullable types."""
     from langchain_groq import ChatGroq
+
     from app.agents.llm import build_strict_json_schema, get_llm, get_structured_llm
 
     for schema_cls in (AIReviewResult, TestGenerationResult):
@@ -765,6 +766,7 @@ def test_http_400_never_retries():
 def test_http_429_exponential_backoff_and_concurrency_limit(monkeypatch):
     import threading
     import time
+
     from app.agents.token_budget import llm_rate_limiter
 
     # 1. Exponential backoff when no Retry-After header is present.

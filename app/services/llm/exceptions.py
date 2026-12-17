@@ -1,11 +1,35 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any
+
+try:
+    from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
+except ImportError:  # pragma: no cover
+    class SoftTimeLimitExceeded(Exception):
+        pass
+
+    class TimeLimitExceeded(Exception):
+        pass
+
+
+def is_fatal_cancellation_error(exc: BaseException) -> bool:
+    """Return True for Celery task time limits and process/async cancellation errors."""
+    return isinstance(
+        exc,
+        (
+            SoftTimeLimitExceeded,
+            TimeLimitExceeded,
+            KeyboardInterrupt,
+            SystemExit,
+            asyncio.CancelledError,
+        ),
+    )
 
 
 class LLMErrorCategory(StrEnum):
@@ -239,6 +263,9 @@ def classify_llm_error(
     model: str | None = None,
 ) -> ClassifiedLLMError:
     """Classify an LLM exception into retry, fallback, credential, and circuit actions."""
+    if is_fatal_cancellation_error(exc):
+        raise exc
+
     if isinstance(exc, LLMQuotaWaitTimeoutError):
         return ClassifiedLLMError(
             category=LLMErrorCategory.RATE_LIMIT,
@@ -495,8 +522,8 @@ def classify_llm_error(
         message=message,
         status_code=status_code,
         retryable=False,
-        fallback_eligible=True,
-        trip_circuit=True,
+        fallback_eligible=False,
+        trip_circuit=False,
         provider=provider,
         model=model,
         original_error=exc,

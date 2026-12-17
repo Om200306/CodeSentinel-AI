@@ -23,6 +23,7 @@ from app.agents.nodes.test_executor import test_executor_node
 from app.agents.nodes.test_generator import test_generator_node
 from app.agents.state import CodeReviewState
 from app.config import settings
+from app.services.llm.manager import job_deadline_scope, llm_manager
 
 NEXT_STAGE_AFTER_NODE: dict[str, str] = {
     "code_analysis": "Running security analysis",
@@ -42,7 +43,16 @@ def should_run_sequential_agents(*, sequential_override: bool | None = None) -> 
     mode = (settings.MULTI_AGENT_EXECUTION_MODE or "parallel").strip().lower()
     if mode == "sequential":
         return True
-    return mode == "auto" and int(settings.LLM_MAX_CONCURRENT_REQUESTS) <= 1
+    if mode == "auto":
+        if int(settings.LLM_MAX_CONCURRENT_REQUESTS) <= 1:
+            return True
+        try:
+            spec = llm_manager.get_model_spec()
+            if spec is not None and spec.effective_tpm_limit <= 12000:
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 def _wire_specialist_edges(graph: StateGraph, *, sequential: bool) -> None:
@@ -179,29 +189,46 @@ def run_review_workflow(
 ) -> dict[str, Any]:
     """Execute the review graph and optionally emit real stage transitions."""
     target_graph = compiled_graph or build_review_graph()
+    deadline = initial_state.get("job_deadline_monotonic")
 
-    if on_progress is None:
-        return target_graph.invoke(initial_state, config=run_config)
+    with job_deadline_scope(deadline):
+        if on_progress is None:
+            return target_graph.invoke(initial_state, config=run_config)
 
-    merged_state: dict[str, Any] = dict(initial_state)
-    on_progress("Running static analysis")
+        merged_state: dict[str, Any] = dict(initial_state)
+        on_progress("Running static analysis")
 
-    for update in target_graph.stream(
-        initial_state, config=run_config, stream_mode="updates"
-    ):
-        for node_name, delta in update.items():
-            if isinstance(delta, dict):
-                merged_state.update(delta)
+        for update in target_graph.stream(
+            initial_state, config=run_config, stream_mode="updates"
+        ):
+            for node_name, delta in update.items():
+                if isinstance(delta, dict):
+                    for key, val in delta.items():
+                        if key == "errors" and isinstance(val, list):
+                            merged_state["errors"] = list(
+                                dict.fromkeys([*(merged_state.get("errors") or []), *val])
+                            )
+                        elif key == "skipped_files" and isinstance(val, list):
+                            existing_sk = list(merged_state.get("skipped_files") or [])
+                            seen_sk = {(s.get("file_path"), s.get("reason")) for s in existing_sk}
+                            for sk in val:
+                                sk_key = (sk.get("file_path"), sk.get("reason"))
+                                if sk_key not in seen_sk:
+                                    seen_sk.add(sk_key)
+                                    existing_sk.append(sk)
+                            merged_state["skipped_files"] = existing_sk
+                        else:
+                            merged_state[key] = val
 
-            if node_name == "bug_detector":
-                if not merged_state.get("files"):
-                    next_stage = "Generating final report"
-                elif merged_state.get("enable_multi_agent"):
-                    next_stage = "Running multi-agent analysis"
-                else:
-                    next_stage = "Running AI review"
-                on_progress(next_stage)
-            elif node_name in NEXT_STAGE_AFTER_NODE:
-                on_progress(NEXT_STAGE_AFTER_NODE[node_name])
+                if node_name == "bug_detector":
+                    if not merged_state.get("files"):
+                        next_stage = "Generating final report"
+                    elif merged_state.get("enable_multi_agent"):
+                        next_stage = "Running multi-agent analysis"
+                    else:
+                        next_stage = "Running AI review"
+                    on_progress(next_stage)
+                elif node_name in NEXT_STAGE_AFTER_NODE:
+                    on_progress(NEXT_STAGE_AFTER_NODE[node_name])
 
-    return merged_state
+        return merged_state

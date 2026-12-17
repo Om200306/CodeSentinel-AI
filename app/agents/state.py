@@ -1,4 +1,31 @@
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
+
+
+def _merge_unique_str_list(
+    existing: list[str] | None,
+    update: list[str] | None,
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in [*(existing or []), *(update or [])]:
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+    return merged
+
+
+def _merge_skipped_files(
+    existing: list[dict[str, str]] | None,
+    update: list[dict[str, str]] | None,
+) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    for item in [*(existing or []), *(update or [])]:
+        key = (item.get("file_path"), item.get("reason"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
 
 
 class CodeReviewState(TypedDict, total=False):
@@ -13,9 +40,11 @@ class CodeReviewState(TypedDict, total=False):
     allowed_llm_providers: list[str]
     use_llm: bool
     enable_multi_agent: bool
+    generate_tests: bool
+    job_deadline_monotonic: float | None
 
     # Coverage & context diagnostics
-    skipped_files: list[dict[str, str]]
+    skipped_files: Annotated[list[dict[str, str]], _merge_skipped_files]
     rag_status: dict[str, Any]
     llm_telemetry: dict[str, Any]
 
@@ -34,6 +63,7 @@ class CodeReviewState(TypedDict, total=False):
     codebase_conventions: dict[str, Any]
     codebase_suggestions: list[dict[str, Any]]
     memory_summary: dict[str, Any]
+    prepared_specialist_batches: list[list[dict[str, Any]]]
 
     security_agent_result: dict[str, Any]
     bug_agent_result: dict[str, Any]
@@ -53,7 +83,7 @@ class CodeReviewState(TypedDict, total=False):
     test_execution_results: dict[str, Any]
 
     # Errors
-    errors: list[str]
+    errors: Annotated[list[str], _merge_unique_str_list]
 
     # Final output
     report: dict[str, Any]

@@ -9,6 +9,7 @@ from app.agents.llm import (
     invoke_structured_with_fallback,
     invoke_with_llm_manager,
 )
+from app.agents.nodes.coordinator import verify_ai_findings
 from app.agents.state import CodeReviewState
 from app.agents.token_budget import (
     build_token_batches,
@@ -24,7 +25,8 @@ from app.agents.token_budget import (
 from app.config import settings
 from app.core.security import redact_secrets
 from app.schemas.agent import AIReviewResult
-from app.services.llm.manager import llm_manager
+from app.services.llm.exceptions import is_fatal_cancellation_error
+from app.services.llm.manager import get_job_deadline, llm_manager
 
 logger = logging.getLogger(__name__)
 
@@ -137,11 +139,23 @@ def ai_review_node(state: CodeReviewState) -> dict:
     )
 
     spec = llm_manager.get_model_spec(agent_name="GeneralReviewAgent") if llm is None else None
+    cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+    cfg_out = int(settings.LLM_OUTPUT_TOKEN_RESERVE or 0)
+    m_in = (
+        min(spec.max_input_tokens, cfg_in)
+        if (spec and cfg_in > 0)
+        else (spec.max_input_tokens if spec else (cfg_in if cfg_in > 0 else None))
+    )
+    m_out = (
+        min(spec.max_output_tokens, cfg_out)
+        if (spec and cfg_out > 0)
+        else (spec.max_output_tokens if spec else (cfg_out if cfg_out > 0 else None))
+    )
     input_budget = get_effective_input_budget(
         reserved_prompt_tokens=_PROMPT_OVERHEAD_TOKENS,
-        model_max_input=min(spec.max_input_tokens, int(settings.LLM_MAX_INPUT_TOKENS)) if spec else None,
+        model_max_input=m_in,
         model_tpm_limit=spec.effective_tpm_limit if spec else None,
-        model_output_reserve=min(spec.max_output_tokens, int(settings.LLM_OUTPUT_TOKEN_RESERVE)) if spec else None,
+        model_output_reserve=m_out,
     )
     findings_budget = max(150, input_budget // 4)
     code_budget = max(250, input_budget - findings_budget)
@@ -159,7 +173,13 @@ def ai_review_node(state: CodeReviewState) -> dict:
     allowed_providers = state.get("allowed_llm_providers")
     telemetry_entries: list[dict[str, Any]] = []
 
+    job_deadline = state.get("job_deadline_monotonic") or get_job_deadline()
     for batch_idx, batch_chunks in enumerate(batches, start=1):
+        if job_deadline is not None and (job_deadline - time.monotonic()) < 15.0:
+            errors.append(
+                f"AI review stopped at batch {batch_idx}/{len(batches)} to preserve remaining job time."
+            )
+            break
         if batch_idx > 1 and batch_delay > 0:
             time.sleep(batch_delay)
 
@@ -262,7 +282,9 @@ def ai_review_node(state: CodeReviewState) -> dict:
                 "overall_risk": dumped.get("overall_risk"),
             })
 
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
+            if is_fatal_cancellation_error(error):
+                raise
             logger.error(
                 "AI review batch %d/%d failed (est_prompt_tokens=%d, files=%s): %s",
                 batch_idx,
@@ -309,6 +331,8 @@ def ai_review_node(state: CodeReviewState) -> dict:
         return out_empty
 
     aggregated = _aggregate_review_results(batch_results)
+    if aggregated.get("findings"):
+        aggregated["findings"] = verify_ai_findings(aggregated["findings"], raw_files)
     output: dict[str, Any] = {"ai_review": aggregated}
     if len(errors) > len(initial_errors):
         output["errors"] = errors

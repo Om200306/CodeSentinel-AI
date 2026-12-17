@@ -74,9 +74,9 @@ class SpecializedLLMOptimization(BaseModel):
 class SpecializedLLMAgentResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    findings: list[SpecializedLLMFinding]
-    optimization_suggestions: list[SpecializedLLMOptimization]
     observations: list[str]
+    optimization_suggestions: list[SpecializedLLMOptimization]
+    findings: list[SpecializedLLMFinding]
 
 
 class SpecializedAgentOutput(BaseModel):

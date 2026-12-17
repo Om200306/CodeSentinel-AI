@@ -245,6 +245,8 @@ def test_http_429_58s_retry_after_escalates_immediately_and_accumulates_tokens_o
     monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_1234567890")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIza_test_1234567890")
     monkeypatch.setattr(settings, "GROQ_VALIDATE_MODELS", False)
+    monkeypatch.setattr(settings, "SECURITY_AGENT_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(settings, "PERFORMANCE_AGENT_MODEL", "openai/gpt-oss-20b")
 
     sleeps: list[float] = []
 
@@ -382,6 +384,8 @@ def test_retry_exhaustion_token_budget_and_concurrent_independent_models(monkeyp
     monkeypatch.setattr(settings, "LLM_MODEL_MAX_CONCURRENT_REQUESTS", 2)
     monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_1234567890")
     monkeypatch.setattr(settings, "GROQ_VALIDATE_MODELS", False)
+    monkeypatch.setattr(settings, "SECURITY_AGENT_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setattr(settings, "PERFORMANCE_AGENT_MODEL", "openai/gpt-oss-20b")
 
     # 1. Retry exhaustion records attempts & raises LLMAllProvidersExhaustedError.
     class _Always503Groq(GroqProvider):

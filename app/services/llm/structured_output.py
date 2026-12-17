@@ -435,11 +435,24 @@ def repair_json_string(text: str) -> str:
     return "".join(out)
 
 
+def recover_partial_objects_for_key(text: str, array_key: str) -> list[dict[str, Any]]:
+    """Recover complete JSON objects from a truncated JSON array field."""
+    key_match = re.search(rf'"{re.escape(array_key)}"\s*:\s*\[', text)
+    if not key_match:
+        return []
+    marker_idx = key_match.end() - 1
+    return _recover_objects_from_bracket(text, marker_idx)
+
+
 def recover_partial_test_objects(text: str) -> list[dict[str, Any]]:
     """Recover complete JSON objects from a truncated generated_tests payload."""
     marker_idx = text.find("[")
     if marker_idx == -1:
         return []
+    return _recover_objects_from_bracket(text, marker_idx)
+
+
+def _recover_objects_from_bracket(text: str, marker_idx: int) -> list[dict[str, Any]]:
 
     recovered: list[dict[str, Any]] = []
     idx = marker_idx + 1
@@ -733,6 +746,47 @@ def parse_and_validate_json(
                         redact_secrets(truncate_for_log(raw_text)),
                     )
                     return validated, [trunc_warning, *item_warnings]  # type: ignore[return-value]
+        elif schema.__name__ == "SpecializedLLMAgentResponse":
+            rec_findings = recover_partial_objects_for_key(cleaned, "findings")
+            rec_opts = recover_partial_objects_for_key(cleaned, "optimization_suggestions")
+            if rec_findings or rec_opts:
+                try:
+                    validated_sp, sp_warnings = _validate_dict_with_safe_recovery(
+                        {
+                            "findings": rec_findings,
+                            "optimization_suggestions": rec_opts,
+                            "observations": [],
+                        },
+                        schema,
+                    )
+                    trunc_warn = (
+                        "Specialist output was truncated; "
+                        f"recovered {len(rec_findings)} finding(s) and {len(rec_opts)} optimization(s)"
+                    )
+                    return validated_sp, [trunc_warn, *sp_warnings]
+                except Exception as rec_exc:  # noqa: BLE001
+                    logger.debug("Partial recovery skipped: %s", redact_secrets(str(rec_exc)))
+        elif schema.__name__ == "AIReviewResult":
+            rec_findings = recover_partial_objects_for_key(cleaned, "findings")
+            rec_opts = recover_partial_objects_for_key(cleaned, "optimization_suggestions")
+            if rec_findings or rec_opts:
+                try:
+                    validated_ai, ai_warnings = _validate_dict_with_safe_recovery(
+                        {
+                            "summary": "Partial AI review recovered from truncated response.",
+                            "findings": rec_findings,
+                            "optimization_suggestions": rec_opts,
+                            "overall_risk": "medium",
+                        },
+                        schema,
+                    )
+                    trunc_warn = (
+                        "AI review output was truncated; "
+                        f"recovered {len(rec_findings)} finding(s) and {len(rec_opts)} optimization(s)"
+                    )
+                    return validated_ai, [trunc_warn, *ai_warnings]
+                except Exception as rec_exc:  # noqa: BLE001
+                    logger.debug("Partial recovery skipped: %s", redact_secrets(str(rec_exc)))
 
         if finish_reason and finish_reason.lower() == "length":
             raise LLMTruncatedResponseError(

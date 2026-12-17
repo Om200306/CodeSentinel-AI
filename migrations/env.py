@@ -1,10 +1,9 @@
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-from app import models
-from app.database.base import Base
+from sqlalchemy import engine_from_config, pool
+
 from app.config import settings
+from app.database.base import Base
 
 database_url = settings.DATABASE_URL
 

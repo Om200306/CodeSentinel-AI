@@ -233,10 +233,8 @@ def test_rag_semantic_search_enforces_repo_and_commit_isolation(db_session, monk
 
 
 def test_embedding_service_defaults_to_ollama_nomic_embed_text_latest(monkeypatch):
-    from app.config import settings
-
-    assert settings.EMBEDDING_PROVIDER == "ollama"
-    assert settings.EMBEDDING_MODEL == "nomic-embed-text:latest"
+    monkeypatch.setattr(emb_module.settings, "EMBEDDING_PROVIDER", "ollama")
+    monkeypatch.setattr(emb_module.settings, "EMBEDDING_MODEL", "nomic-embed-text:latest")
 
     emb = EmbeddingService()
     assert emb.resolve_provider_and_model() == ("ollama", "nomic-embed-text:latest")

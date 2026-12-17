@@ -46,6 +46,8 @@ class LLMCallRecord:
     user_id: int | None = None
     review_id: int | None = None
     error_category: str | None = None
+    provider_status: str = "ok"
+    usage_source: str = "provider"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -80,6 +82,10 @@ class LLMCallRecord:
             payload["review_id"] = self.review_id
         if self.error_category is not None:
             payload["error_category"] = self.error_category
+        if self.provider_status != "ok":
+            payload["provider_status"] = self.provider_status
+        if self.usage_source != "provider":
+            payload["usage_source"] = self.usage_source
         return payload
 
 
@@ -190,6 +196,8 @@ class TokenTracker:
         fallback_attempts: int = 0,
         cost_override_usd: float | None = None,
         error_category: str | None = None,
+        provider_status: str = "ok",
+        usage_source: str = "provider",
     ) -> LLMCallRecord:
         in_tok = int((usage or {}).get("input_tokens") or (usage or {}).get("prompt_tokens") or 0)
         out_tok = int((usage or {}).get("output_tokens") or (usage or {}).get("completion_tokens") or 0)
@@ -227,6 +235,8 @@ class TokenTracker:
             user_id=ctx.get("user_id"),
             review_id=ctx.get("review_id"),
             error_category=error_category,
+            provider_status=provider_status,
+            usage_source=usage_source,
         )
 
         if settings.LLM_TOKEN_TRACKING_ENABLED:

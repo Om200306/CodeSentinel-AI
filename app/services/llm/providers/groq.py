@@ -16,8 +16,10 @@ from app.services.llm.providers.base import (
     BaseLLMProvider,
     ModelSpec,
     apply_model_spec_overrides,
+    build_header_capturing_httpx_client,
     invoke_langchain_structured_once,
 )
+from app.services.llm.structured_output import supports_param
 
 logger = logging.getLogger(__name__)
 
@@ -27,41 +29,55 @@ T = TypeVar("T", bound=BaseModel)
 _GROQ_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "openai/gpt-oss-20b": {
         "context_window": 131072,
+        "max_input_tokens": 2400,
+        "max_output_tokens": 2000,
         "tpm_limit": 8000,
         "rpm_limit": 30,
         "tpd_limit": 200000,
         "rpd_limit": 1000,
         "supports_strict_json_schema": True,
+        "is_reasoning_model": True,
+        "reasoning_reserve_tokens": 1000,
         "cost_per_1k_input_usd": 0.0001,
         "cost_per_1k_output_usd": 0.0003,
     },
     "openai/gpt-oss-120b": {
         "context_window": 131072,
+        "max_input_tokens": 2400,
+        "max_output_tokens": 2000,
         "tpm_limit": 8000,
         "rpm_limit": 30,
         "tpd_limit": 200000,
         "rpd_limit": 1000,
         "supports_strict_json_schema": True,
+        "is_reasoning_model": True,
+        "reasoning_reserve_tokens": 1000,
         "cost_per_1k_input_usd": 0.00015,
         "cost_per_1k_output_usd": 0.00075,
     },
     "llama-3.3-70b-versatile": {
         "context_window": 131072,
+        "max_input_tokens": 3600,
+        "max_output_tokens": 2000,
         "tpm_limit": 12000,
         "rpm_limit": 30,
         "tpd_limit": 100000,
         "rpd_limit": 1000,
         "supports_strict_json_schema": False,
+        "is_reasoning_model": False,
         "cost_per_1k_input_usd": 0.00059,
         "cost_per_1k_output_usd": 0.00079,
     },
     "llama-3.1-8b-instant": {
         "context_window": 131072,
+        "max_input_tokens": 1800,
+        "max_output_tokens": 1500,
         "tpm_limit": 6000,
         "rpm_limit": 30,
         "tpd_limit": 500000,
         "rpd_limit": 14400,
         "supports_strict_json_schema": False,
+        "is_reasoning_model": False,
         "cost_per_1k_input_usd": 0.00005,
         "cost_per_1k_output_usd": 0.00008,
     },
@@ -82,17 +98,28 @@ class GroqProvider(BaseLLMProvider):
         self._remote_models_cred_fp: str = ""
         self._models_fetch_lock = threading.Lock()
 
+    def _api_key(self) -> str:
+        return settings.resolve_llm_api_key(self.provider_name)
+
     def is_configured(self) -> bool:
-        return bool((settings.GROQ_API_KEY or "").strip())
+        return bool(self._api_key())
 
     def credential_fingerprint(self) -> str:
-        key = (settings.GROQ_API_KEY or "").strip()
+        key = self._api_key()
         if not key:
             return "unconfigured"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
     def known_models(self) -> tuple[str, ...]:
         return tuple(_GROQ_MODEL_CATALOG.keys())
+
+    def fallback_models(self, current_model: str | None = None) -> tuple[str, ...]:
+        return (
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+        )
 
     def mark_model_unavailable(self, model_id: str, *, reason: str = "model_not_found") -> None:
         """Record a model as unavailable after HTTP 404 / deprecation so it is not called again."""
@@ -116,8 +143,7 @@ class GroqProvider(BaseLLMProvider):
         """Fetch active model IDs from Groq /openai/v1/models with TTL caching."""
         if not settings.GROQ_VALIDATE_MODELS or not self.is_configured():
             return None
-        key = (settings.GROQ_API_KEY or "").strip()
-        # Skip live network calls for obvious test/placeholder keys unless a mock transport is injected.
+        key = self._api_key()
         if self._http_transport is None and (
             key.startswith(("test", "fake", "your_")) or len(key) < 20
         ):
@@ -135,9 +161,6 @@ class GroqProvider(BaseLLMProvider):
             ):
                 return set(self._remote_models_cache)
 
-        # A per-provider single-flight lock prevents concurrent router calls in one
-        # worker from stampeding the discovery endpoint. Redis-backed routing still
-        # shares the resulting TTL behavior across workers without exposing the key.
         with self._models_fetch_lock:
             now = time.monotonic()
             with self._lock:
@@ -209,6 +232,12 @@ class GroqProvider(BaseLLMProvider):
         if cleaned.startswith("openai/gpt-oss") and settings.GROQ_TPM_LIMIT:
             configured_tpm = min(configured_tpm, int(settings.GROQ_TPM_LIMIT))
 
+        is_reasoning = bool(profile.get("is_reasoning_model", "gpt-oss" in cleaned.lower()))
+        default_in = int(profile.get("max_input_tokens", min(4000, max(1200, int(configured_tpm * 0.35)))))
+        default_out = int(profile.get("max_output_tokens", 2000))
+        cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+        cfg_out = int(settings.LLM_MAX_OUTPUT_TOKENS or 0)
+
         supports_strict = bool(
             profile.get(
                 "supports_strict_json_schema",
@@ -220,8 +249,8 @@ class GroqProvider(BaseLLMProvider):
             provider=self.provider_name,
             model_id=cleaned,
             context_window=int(profile.get("context_window", 131072)),
-            max_input_tokens=max(400, int(settings.LLM_MAX_INPUT_TOKENS)),
-            max_output_tokens=max(200, int(settings.LLM_MAX_OUTPUT_TOKENS)),
+            max_input_tokens=max(400, cfg_in if cfg_in > 0 else default_in),
+            max_output_tokens=max(200, cfg_out if cfg_out > 0 else default_out),
             tpm_limit=max(1000, configured_tpm),
             rpm_limit=max(1, int(profile.get("rpm_limit", settings.GROQ_RPM_LIMIT))),
             tpd_limit=profile.get("tpd_limit"),
@@ -232,6 +261,10 @@ class GroqProvider(BaseLLMProvider):
             supports_structured_output=True,
             supports_strict_json_schema=supports_strict,
             supports_json_mode=True,
+            is_reasoning_model=is_reasoning,
+            reasoning_reserve_tokens=int(profile.get("reasoning_reserve_tokens", 1000 if is_reasoning else 0)),
+            supports_temperature=bool(profile.get("supports_temperature", True)),
+            default_temperature=float(profile.get("default_temperature", 0.2)),
             cost_per_1k_input_usd=float(profile.get("cost_per_1k_input_usd", 0.0)),
             cost_per_1k_output_usd=float(profile.get("cost_per_1k_output_usd", 0.0)),
         )
@@ -243,25 +276,29 @@ class GroqProvider(BaseLLMProvider):
         *,
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        http_client: httpx.Client | None = None,
     ) -> ChatGroq:
-        if not self.is_configured():
-            raise ValueError("GROQ_API_KEY is not configured")
+        api_key = self._api_key()
+        if not api_key:
+            raise ValueError("LLM_API_KEY / GROQ_API_KEY is not configured")
 
         spec = self.get_model_spec(model_id)
         timeout = float(timeout_seconds or spec.timeout_seconds)
-        out_tokens = int(max_output_tokens or spec.max_output_tokens)
+        out_tokens = int(max_output_tokens or spec.effective_max_output_tokens)
 
         groq_kwargs: dict[str, Any] = {
-            "groq_api_key": settings.GROQ_API_KEY,
+            "groq_api_key": api_key,
             "model": spec.model_id,
-            "temperature": 0.2,
             # Disable Groq SDK internal retries so centralized RetryHandler is the sole retry layer.
             "max_retries": 0,
             "request_timeout": timeout,
             "max_tokens": out_tokens,
         }
-        lowered = spec.model_id.lower()
-        if "gpt-oss" in lowered:
+        if spec.supports_temperature:
+            groq_kwargs["temperature"] = spec.default_temperature
+        if http_client is not None:
+            groq_kwargs["http_client"] = http_client
+        if spec.is_reasoning_model:
             groq_kwargs["model_kwargs"] = {
                 "include_reasoning": bool(settings.GROQ_INCLUDE_REASONING),
             }
@@ -280,22 +317,39 @@ class GroqProvider(BaseLLMProvider):
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
         diagnostics_out: dict[str, int] | None = None,
+        response_headers_out: dict[str, str] | None = None,
     ) -> tuple[T, list[str], dict[str, int] | None]:
         spec = self.get_model_spec(model_id)
-        llm = self.build_chat_model(
-            model_id,
-            max_output_tokens=max_output_tokens,
-            timeout_seconds=timeout_seconds,
+        effective_out = (
+            max(int(max_output_tokens), spec.effective_max_output_tokens)
+            if max_output_tokens is not None
+            else spec.effective_max_output_tokens
         )
-        return invoke_langchain_structured_once(
-            llm,
-            prompt,
-            prompt_inputs,
-            schema,
-            operation_name=operation_name,
-            use_strict_schema=spec.supports_strict_json_schema,
-            supports_json_mode=spec.supports_json_mode,
-            provider_name=self.provider_name,
-            model_name=spec.model_id,
-            diagnostics_out=diagnostics_out,
+        timeout = float(timeout_seconds or spec.timeout_seconds)
+        http_client = build_header_capturing_httpx_client(
+            response_headers_out,
+            timeout_seconds=timeout,
         )
+        try:
+            build_kwargs: dict[str, Any] = {
+                "max_output_tokens": effective_out,
+                "timeout_seconds": timeout,
+            }
+            if http_client is not None and supports_param(self.build_chat_model, "http_client"):
+                build_kwargs["http_client"] = http_client
+            llm = self.build_chat_model(model_id, **build_kwargs)
+            return invoke_langchain_structured_once(
+                llm,
+                prompt,
+                prompt_inputs,
+                schema,
+                operation_name=operation_name,
+                use_strict_schema=spec.supports_strict_json_schema,
+                supports_json_mode=spec.supports_json_mode,
+                provider_name=self.provider_name,
+                model_name=spec.model_id,
+                diagnostics_out=diagnostics_out,
+            )
+        finally:
+            if http_client is not None:
+                http_client.close()

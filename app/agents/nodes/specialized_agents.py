@@ -21,7 +21,8 @@ from app.agents.token_budget import (
     prioritize_files_for_review,
 )
 from app.config import settings
-from app.services.llm.manager import llm_manager
+from app.services.llm.exceptions import is_fatal_cancellation_error
+from app.services.llm.manager import get_job_deadline, llm_manager
 
 _DEFAULT_GET_LLM = get_llm
 _DEFAULT_INVOKE_STRUCTURED = invoke_structured_with_fallback
@@ -127,7 +128,8 @@ def _invoke_specialist_llm(
     rag_chunks = deduplicate_rag_chunks(state.get("retrieved_chunks") or [], max_items=6)
     rag_text = "\n".join(
         f"- {c.get('file_path')}:{c.get('start_line')}-{c.get('end_line')} "
-        f"({c.get('function_name') or c.get('class_name') or 'module'})"
+        f"({c.get('function_name') or c.get('class_name') or 'module'})\n"
+        f"{redact_secrets(str(c.get('content') or '')[:300])}"
         for c in rag_chunks
     ) or "None"
 
@@ -138,13 +140,29 @@ def _invoke_specialist_llm(
     spec = llm_manager.get_model_spec(agent_name=agent_name) if use_central_manager else None
     sys_prompt = _LLM_SPECIALIST_PROMPTS[agent_name]
     overhead = estimate_tokens(sys_prompt + arch_summary + rag_text) + 320
+    cfg_in = int(settings.LLM_MAX_INPUT_TOKENS or 0)
+    cfg_out = int(settings.LLM_OUTPUT_TOKEN_RESERVE or 0)
+    m_in = (
+        min(spec.max_input_tokens, cfg_in)
+        if (spec and cfg_in > 0)
+        else (spec.max_input_tokens if spec else (cfg_in if cfg_in > 0 else None))
+    )
+    m_out = (
+        min(spec.max_output_tokens, cfg_out)
+        if (spec and cfg_out > 0)
+        else (spec.max_output_tokens if spec else (cfg_out if cfg_out > 0 else None))
+    )
     budget = get_effective_input_budget(
         overhead,
-        model_max_input=min(spec.max_input_tokens, int(settings.LLM_MAX_INPUT_TOKENS)) if spec else None,
+        model_max_input=m_in,
         model_tpm_limit=spec.effective_tpm_limit if spec else None,
-        model_output_reserve=min(spec.max_output_tokens, int(settings.LLM_OUTPUT_TOKEN_RESERVE)) if spec else None,
+        model_output_reserve=m_out,
     )
-    batches = build_token_batches(selected_files, max_batch_tokens=budget)
+    precomputed = state.get("prepared_specialist_batches")
+    if isinstance(precomputed, list) and precomputed and cfg_in <= 0 and not state.get("focus_files"):
+        batches = precomputed
+    else:
+        batches = build_token_batches(selected_files, max_batch_tokens=budget)
 
     llm_client = None if use_central_manager else get_llm()
     collected_findings: list[dict[str, Any]] = []
@@ -183,7 +201,11 @@ def _invoke_specialist_llm(
         seen_sig_keys.add(s_key)
         deduped_signals.append(s)
 
+    job_deadline = state.get("job_deadline_monotonic") or get_job_deadline()
     for batch in processed_batches:
+        if job_deadline is not None and (job_deadline - time.monotonic()) < 15.0:
+            collected_obs.append(f"{agent_name} stopped before remaining batch due to job deadline.")
+            break
         code_payload = "\n\n".join(
             f"FILE: {entry['file_path']} (lines {entry.get('start_line', 1)}-{entry.get('end_line', '')})\n"
             f"{redact_secrets(str(entry.get('content') or ''))}"
@@ -308,6 +330,8 @@ def _run_agent_safely(
         output.duration_ms = round((time.monotonic() - started) * 1000, 2)
         return output.model_dump()
     except Exception as exc:
+        if is_fatal_cancellation_error(exc):
+            raise
         logger.exception("%s failed during multi-agent review", agent_name)
         partial_meta = getattr(exc, "_exec_meta", {}) or {}
         failed = SpecializedAgentOutput(

@@ -10,8 +10,8 @@ from app.main import app
 from app.models import Repository, User
 from app.services import embedding_service as emb_module
 from app.services import review_memory_service as mem_module
-from app.services.embedding_service import EmbeddingService
 from app.services.auth_service import auth_service
+from app.services.embedding_service import EmbeddingService
 from app.services.github_service import github_services
 from app.services.review_memory_service import review_memory_service
 
