@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { LogOut, Menu, Moon, Sun, User } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { Building2, LogOut, Mail, Menu, Moon, Sun, Shield, User } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { useOptionalTenant } from "@/context/TenantContext";
 import { reviewService } from "@/api/reviewService";
 import { useOptionalAuth } from "@/context/AuthContext";
 import { useTheme } from "@/context/ThemeContext";
@@ -13,6 +14,7 @@ interface TopbarProps {
 export function Topbar({ title, onOpenSidebar }: TopbarProps) {
   const { theme, toggleTheme } = useTheme();
   const auth = useOptionalAuth();
+  const tenant = useOptionalTenant();
   const navigate = useNavigate();
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
 
@@ -58,6 +60,41 @@ export function Topbar({ title, onOpenSidebar }: TopbarProps) {
       </div>
 
       <div className="flex items-center gap-3">
+        {tenant && tenant.organizations.length > 0 && (
+          <div className="hidden sm:flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
+            <Building2 className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+            <label htmlFor="org-switcher" className="sr-only">
+              Active Organization
+            </label>
+            <select
+              id="org-switcher"
+              aria-label="Active Organization"
+              value={tenant.activeOrgId ?? ""}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                tenant.setActiveOrgId(Number.isInteger(val) && val > 0 ? val : null);
+              }}
+              className="bg-transparent font-medium text-slate-800 focus:outline-none dark:text-slate-200"
+            >
+              {tenant.organizations.map((org) => (
+                <option key={org.id} value={org.id} className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+                  {org.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {tenant && tenant.pendingInvitations.length > 0 && (
+          <Link
+            to="/invitations"
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+          >
+            <Mail className="h-3.5 w-3.5" />
+            <span>{tenant.pendingInvitations.length} Invite</span>
+          </Link>
+        )}
+
         <div
           className="hidden sm:inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
           title="Backend API status"
@@ -87,9 +124,16 @@ export function Topbar({ title, onOpenSidebar }: TopbarProps) {
               <span className="font-medium text-slate-800 dark:text-slate-200">
                 @{auth.user.username}
               </span>
-              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-700 dark:text-sky-300">
-                {auth.user.role}
-              </span>
+              {auth.user.platform_role === "super_admin" ? (
+                <span className="inline-flex items-center gap-1 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-purple-700 dark:text-purple-300">
+                  <Shield className="h-2.5 w-2.5" />
+                  Super Admin
+                </span>
+              ) : (
+                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-700 dark:text-sky-300">
+                  {tenant?.activeOrg?.my_org_role ?? auth.user.role}
+                </span>
+              )}
             </div>
             <button
               type="button"

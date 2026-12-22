@@ -12,7 +12,7 @@ from redis.exceptions import RedisError
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import settings
-from app.services.auth_service import ACCESS_COOKIE_NAME, auth_service
+from app.core.security import ACCESS_COOKIE_NAME, resolve_client_ip
 from app.services.redis_service import get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,8 @@ _REVIEW_PREFIXES: tuple[str, ...] = (
 _AUTH_PREFIXES: tuple[str, ...] = (
     "/auth/",
     "/api/v1/auth/",
+    "/invitations/",
+    "/api/v1/invitations/",
 )
 
 
@@ -119,14 +121,6 @@ class DistributedRateLimiter:
 rate_limiter = DistributedRateLimiter()
 
 
-def _resolve_client_ip(request: Request) -> str:
-    if settings.TRUST_PROXY_HEADERS:
-        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
-    return request.client.host if request.client else "unknown"
-
-
 def _resolve_rate_limit_subject(request: Request) -> str:
     auth_header = (request.headers.get("authorization") or "").strip()
     token = ""
@@ -137,6 +131,8 @@ def _resolve_rate_limit_subject(request: Request) -> str:
 
     if token:
         if token.count(".") == 2:
+            from app.services.auth_service import auth_service
+
             try:
                 payload = auth_service.decode_access_token(token)
                 return f"user:{payload['sub']}"
@@ -145,7 +141,7 @@ def _resolve_rate_limit_subject(request: Request) -> str:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         return f"tok:{digest}"
 
-    return f"ip:{_resolve_client_ip(request)}"
+    return f"ip:{resolve_client_ip(request)}"
 
 
 def _resolve_tier_and_limit(path: str, method: str) -> tuple[str, int]:

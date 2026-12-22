@@ -35,7 +35,9 @@ class CodeReviewState(TypedDict, total=False):
     repository: str
     branch: str
     commit_sha: str
+    organization_id: int | None
     repository_id: int | None
+    user_id: int | None
     is_private: bool
     allowed_llm_providers: list[str]
     use_llm: bool

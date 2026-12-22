@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.agents.token_budget import filter_reviewable_files
 from app.config import settings
 from app.core.metrics import metrics_registry
-from app.models import CodeChunk
+from app.models import CodeChunk, Repository
 from app.schemas.repository_context import RepositoryContext
 from app.services.code_chunker import ChunkDraft, code_chunker
 from app.services.embedding_service import cosine_similarity, embedding_service
@@ -49,6 +49,7 @@ class StoredChunkRecord:
     content: str
     embedding: list[float]
     embedding_model: str
+    organization_id: int | None = None
     repository_id: int | None = None
 
 
@@ -59,6 +60,7 @@ class VectorStore(Protocol):
         embedding_model: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> dict[str, list[float]]: ...
 
     def get_commit_chunks(
@@ -67,6 +69,7 @@ class VectorStore(Protocol):
         commit_sha: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> list[StoredChunkRecord]: ...
 
     def replace_file_chunks(
@@ -76,6 +79,8 @@ class VectorStore(Protocol):
         file_paths: set[str],
         records: list[StoredChunkRecord],
         db: Session | None = None,
+        repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> None: ...
 
 
@@ -92,6 +97,7 @@ class InMemoryVectorStore:
         embedding_model: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> dict[str, list[float]]:
         return {
             h: self._hash_cache[(embedding_model, h)]
@@ -105,10 +111,13 @@ class InMemoryVectorStore:
         commit_sha: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> list[StoredChunkRecord]:
         items = list(self._records.get((repository_name, commit_sha), []))
         if repository_id is not None:
-            return [item for item in items if item.repository_id == repository_id]
+            items = [item for item in items if item.repository_id == repository_id]
+        if organization_id is not None:
+            items = [item for item in items if item.organization_id == organization_id]
         return items
 
     def replace_file_chunks(
@@ -118,12 +127,18 @@ class InMemoryVectorStore:
         file_paths: set[str],
         records: list[StoredChunkRecord],
         db: Session | None = None,
+        repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> None:
         key = (repository_name, commit_sha)
         existing = [
             rec
             for rec in self._records.get(key, [])
-            if rec.file_path not in file_paths
+            if not (
+                rec.file_path in file_paths
+                and (repository_id is None or rec.repository_id == repository_id)
+                and (organization_id is None or rec.organization_id == organization_id)
+            )
         ]
         for rec in records:
             self._hash_cache[(rec.embedding_model, rec.content_hash)] = rec.embedding
@@ -139,6 +154,7 @@ class PostgresVectorStore:
         embedding_model: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> dict[str, list[float]]:
         if db is None or not content_hashes:
             return {}
@@ -148,6 +164,12 @@ class PostgresVectorStore:
         ]
         if repository_id is not None:
             filters.append(CodeChunk.repository_id == repository_id)
+        if organization_id is not None:
+            filters.append(
+                CodeChunk.repository_id.in_(
+                    select(Repository.id).where(Repository.organization_id == organization_id)
+                )
+            )
         rows = db.execute(
             select(CodeChunk.content_hash, CodeChunk.embedding).where(*filters)
         ).all()
@@ -159,6 +181,7 @@ class PostgresVectorStore:
         commit_sha: str,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> list[StoredChunkRecord]:
         if db is None:
             return []
@@ -168,6 +191,12 @@ class PostgresVectorStore:
         ]
         if repository_id is not None:
             filters.append(CodeChunk.repository_id == repository_id)
+        if organization_id is not None:
+            filters.append(
+                CodeChunk.repository_id.in_(
+                    select(Repository.id).where(Repository.organization_id == organization_id)
+                )
+            )
         rows = db.scalars(select(CodeChunk).where(*filters)).all()
         return [
             StoredChunkRecord(
@@ -184,6 +213,7 @@ class PostgresVectorStore:
                 content=row.content,
                 embedding=list(row.embedding),
                 embedding_model=row.embedding_model,
+                organization_id=organization_id,
                 repository_id=row.repository_id,
             )
             for row in rows
@@ -196,22 +226,31 @@ class PostgresVectorStore:
         file_paths: set[str],
         records: list[StoredChunkRecord],
         db: Session | None = None,
+        repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> None:
         if db is None:
             raise ValueError("Database session is required for PostgresVectorStore.")
         try:
             if file_paths:
-                db.execute(
-                    delete(CodeChunk).where(
-                        CodeChunk.repository_name == repository_name,
-                        CodeChunk.commit_sha == commit_sha,
-                        CodeChunk.file_path.in_(list(file_paths)),
+                del_filters = [
+                    CodeChunk.repository_name == repository_name,
+                    CodeChunk.commit_sha == commit_sha,
+                    CodeChunk.file_path.in_(list(file_paths)),
+                ]
+                if repository_id is not None:
+                    del_filters.append(CodeChunk.repository_id == repository_id)
+                if organization_id is not None:
+                    del_filters.append(
+                        CodeChunk.repository_id.in_(
+                            select(Repository.id).where(Repository.organization_id == organization_id)
+                        )
                     )
-                )
+                db.execute(delete(CodeChunk).where(*del_filters))
             for rec in records:
                 db.add(
                     CodeChunk(
-                        repository_id=rec.repository_id,
+                        repository_id=rec.repository_id if rec.repository_id is not None else repository_id,
                         repository_name=rec.repository_name,
                         branch=rec.branch,
                         commit_sha=rec.commit_sha,
@@ -249,6 +288,26 @@ class RAGService:
     def store(self) -> VectorStore:
         return self._store
 
+    @staticmethod
+    def _resolve_organization_id(
+        *,
+        db: Session | None,
+        repository_id: int | None,
+        organization_id: int | None,
+    ) -> int | None:
+        if repository_id is not None and db is not None:
+            repo_org_id = db.scalar(
+                select(Repository.organization_id).where(Repository.id == repository_id)
+            )
+            if (
+                organization_id is not None
+                and repo_org_id is not None
+                and repo_org_id != organization_id
+            ):
+                raise PermissionError("Repository organization mismatch for RAG operation.")
+            return organization_id if organization_id is not None else repo_org_id
+        return organization_id
+
     def index_files(
         self,
         *,
@@ -256,6 +315,7 @@ class RAGService:
         branch: str,
         commit_sha: str,
         files: list[dict],
+        organization_id: int | None = None,
         repository_id: int | None = None,
         db: Session | None = None,
         prune_stale_files: bool = True,
@@ -301,6 +361,11 @@ class RAGService:
         timeout_budget = max(1.0, float(settings.RAG_INDEXING_TIMEOUT_SECONDS))
         deadline = started + timeout_budget
 
+        resolved_org_id = self._resolve_organization_id(
+            db=db,
+            repository_id=repository_id,
+            organization_id=organization_id,
+        )
         try:
             with self._index_lock:
                 _, model = embedding_service.resolve_provider_and_model()
@@ -309,6 +374,7 @@ class RAGService:
                     commit_sha,
                     db=db,
                     repository_id=repository_id,
+                    organization_id=resolved_org_id,
                 )
             existing_by_key = {
                 (c.file_path, c.start_line, c.end_line, c.content_hash, c.embedding_model): c.embedding
@@ -321,6 +387,7 @@ class RAGService:
                 model,
                 db=db,
                 repository_id=repository_id,
+                organization_id=resolved_org_id,
             )
             # Also reuse vectors already stored on this commit to avoid re-embedding unchanged chunks.
             for draft in drafts:
@@ -378,6 +445,7 @@ class RAGService:
             if dirty_files:
                 records_to_write = [
                     StoredChunkRecord(
+                        organization_id=resolved_org_id,
                         repository_id=repository_id,
                         repository_name=draft.repository_name,
                         branch=draft.branch,
@@ -402,6 +470,8 @@ class RAGService:
                     file_paths=dirty_files,
                     records=records_to_write,
                     db=db,
+                    repository_id=repository_id,
+                    organization_id=resolved_org_id,
                 )
             stage_durations["vector_database_writes"] = time.monotonic() - write_started
 
@@ -448,10 +518,16 @@ class RAGService:
         new_commit_sha: str,
         changed_files: list[dict],
         deleted_paths: set[str] | None = None,
+        organization_id: int | None = None,
         repository_id: int | None = None,
         db: Session | None = None,
     ) -> dict[str, int]:
         """Carry forward unchanged chunks from base_commit_sha and embed only changed files."""
+        resolved_org_id = self._resolve_organization_id(
+            db=db,
+            repository_id=repository_id,
+            organization_id=organization_id,
+        )
         deleted = set(deleted_paths or set())
         changed_paths = {f.get("file_path", "") for f in changed_files if f.get("file_path")}
         excluded = deleted | changed_paths
@@ -460,9 +536,12 @@ class RAGService:
             repository_name,
             base_commit_sha,
             db=db,
+            repository_id=repository_id,
+            organization_id=resolved_org_id,
         )
         carried_records = [
             StoredChunkRecord(
+                organization_id=resolved_org_id if resolved_org_id is not None else rec.organization_id,
                 repository_id=repository_id or rec.repository_id,
                 repository_name=repository_name,
                 branch=branch,
@@ -489,6 +568,8 @@ class RAGService:
                 file_paths=carried_paths,
                 records=carried_records,
                 db=db,
+                repository_id=repository_id,
+                organization_id=resolved_org_id,
             )
 
         changed_stats = self.index_files(
@@ -496,6 +577,7 @@ class RAGService:
             branch=branch,
             commit_sha=new_commit_sha,
             files=changed_files,
+            organization_id=resolved_org_id,
             repository_id=repository_id,
             db=db,
             prune_stale_files=False,
@@ -514,20 +596,36 @@ class RAGService:
         top_k: int | None = None,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
         allow_latest_commit_fallback: bool = False,
     ) -> list[RetrievedCodeChunk]:
-        """Perform semantic code search scoped to (repository_name, commit_sha) and repository_id."""
+        """Perform semantic code search scoped to organization, repository, and commit."""
         limit = top_k or settings.RAG_TOP_K
+        resolved_org_id = self._resolve_organization_id(
+            db=db,
+            repository_id=repository_id,
+            organization_id=organization_id,
+        )
         chunks = self._store.get_commit_chunks(
             repository_name,
             commit_sha,
             db=db,
             repository_id=repository_id,
+            organization_id=resolved_org_id,
         )
         if not chunks and allow_latest_commit_fallback and db is not None:
+            fallback_filters = [CodeChunk.repository_name == repository_name]
+            if repository_id is not None:
+                fallback_filters.append(CodeChunk.repository_id == repository_id)
+            if resolved_org_id is not None:
+                fallback_filters.append(
+                    CodeChunk.repository_id.in_(
+                        select(Repository.id).where(Repository.organization_id == resolved_org_id)
+                    )
+                )
             latest_sha = db.scalar(
                 select(CodeChunk.commit_sha)
-                .where(CodeChunk.repository_name == repository_name)
+                .where(*fallback_filters)
                 .order_by(CodeChunk.created_at.desc(), CodeChunk.id.desc())
                 .limit(1)
             )
@@ -537,6 +635,7 @@ class RAGService:
                     latest_sha,
                     db=db,
                     repository_id=repository_id,
+                    organization_id=resolved_org_id,
                 )
         if not chunks:
             return []
@@ -584,6 +683,7 @@ class RAGService:
         top_k: int = 8,
         db: Session | None = None,
         repository_id: int | None = None,
+        organization_id: int | None = None,
     ) -> list[RetrievedCodeChunk]:
         """Retrieve semantic hits prioritized with dependency-graph neighbors."""
         related_paths = set(
@@ -596,6 +696,7 @@ class RAGService:
             top_k=max(top_k * 2, 16),
             db=db,
             repository_id=repository_id,
+            organization_id=organization_id,
             allow_latest_commit_fallback=True,
         )
         for item in candidates:

@@ -17,7 +17,10 @@ import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { LoadingState } from "@/components/common/LoadingState";
 import { Pagination } from "@/components/common/Pagination";
 import { ActiveJobBanner } from "@/components/pull-requests/ActiveJobBanner";
+import { ReadOnlyViewerBanner } from "@/components/auth/RequirePermission";
+import { useOptionalTenant } from "@/context/TenantContext";
 import { useToast } from "@/context/ToastContext";
+import { PERM_REVIEW_RUN, useRepoPermissions } from "@/hooks/usePermission";
 import type {
   GitHubPullRequestSummary,
   PullRequestHistoryItem,
@@ -29,6 +32,8 @@ const PAGE_SIZE = 10;
 
 export function PullRequests() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
   const { showToast } = useToast();
 
   const [repos, setRepos] = useState<RepositoryHistoryItem[]>([]);
@@ -57,7 +62,7 @@ export function PullRequests() {
     let active = true;
     setLoadingRepos(true);
     repositoryService
-      .listRegistered(100, 0)
+      .listRegistered(100, 0, activeOrgId ?? undefined)
       .then((res) => {
         if (!active) return;
         setRepos(res.items);
@@ -76,12 +81,14 @@ export function PullRequests() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [activeOrgId]);
 
   const selectedRepo = useMemo(
     () => repos.find((r) => r.id === selectedRepoId) ?? null,
     [repos, selectedRepoId],
   );
+  const { role: selectedRepoRole, can: canSelectedRepo } = useRepoPermissions(selectedRepoId);
+  const canRunPRReview = canSelectedRepo(PERM_REVIEW_RUN);
 
   const loadPullRequests = useCallback(async () => {
     if (!selectedRepo) return;
@@ -131,6 +138,7 @@ export function PullRequests() {
     setSubmittingPr(pullNumber);
     try {
       const res = await jobService.submitPullRequestReview({
+        repository_id: selectedRepo.id,
         owner,
         repo_name: repoName,
         pull_number: pullNumber,
@@ -215,6 +223,7 @@ export function PullRequests() {
             </select>
           </div>
 
+          {canRunPRReview ? (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -252,6 +261,14 @@ export function PullRequests() {
               </button>
             </div>
           </form>
+          ) : (
+            <div className="flex items-end lg:col-span-2">
+              <ReadOnlyViewerBanner
+                role={selectedRepoRole}
+                message="Read-only repository permissions: triggering new PR reviews is restricted to Developers and Owners."
+              />
+            </div>
+          )}
         </div>
       </Card>
 
@@ -385,6 +402,7 @@ export function PullRequests() {
                               View Report
                             </Link>
                           )}
+                          {canRunPRReview && (
                           <button
                             type="button"
                             disabled={submittingPr === pr.number}
@@ -394,6 +412,7 @@ export function PullRequests() {
                             <Play className="h-3.5 w-3.5" />
                             {submittingPr === pr.number ? "Queuing..." : "Start Review"}
                           </button>
+                          )}
                         </div>
                       </td>
                     </tr>

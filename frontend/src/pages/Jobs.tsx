@@ -9,12 +9,15 @@ import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { LoadingState } from "@/components/common/LoadingState";
 import { Pagination } from "@/components/common/Pagination";
+import { useOptionalTenant } from "@/context/TenantContext";
 import type { JobStatus, JobStatusResponse } from "@/types/api";
 import { formatDateTime } from "@/utils/formatters";
 
 const PAGE_SIZE = 15;
 
 export function Jobs() {
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
   const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -28,6 +31,7 @@ export function Jobs() {
     setError(null);
     try {
       const res = await jobService.listJobs({
+        organization_id: activeOrgId ?? undefined,
         status: statusFilter,
         task_type: taskTypeFilter || undefined,
         limit: PAGE_SIZE,
@@ -40,7 +44,7 @@ export function Jobs() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, taskTypeFilter, offset]);
+  }, [activeOrgId, statusFilter, taskTypeFilter, offset]);
 
   useEffect(() => {
     void loadJobs();

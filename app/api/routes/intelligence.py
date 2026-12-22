@@ -6,9 +6,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
+    authorize_repository_target,
     get_current_user,
     get_user_github_token,
-    require_developer,
+    resolve_repo_github_token,
 )
 from app.database.session import get_db
 from app.models import User
@@ -21,12 +22,12 @@ from app.schemas.intelligence import (
     SemanticSearchResponse,
 )
 from app.schemas.repository_context import RepositoryContext
+from app.services.authorization_service import PERM_INTELLIGENCE_READ, PERM_REVIEW_RUN
 from app.services.codebase_recommendation_service import codebase_recommendation_service
 from app.services.cross_file_analyzer import cross_file_analyzer
 from app.services.github_service import github_services, github_token_scope
 from app.services.rag_service import rag_service
 from app.services.repository_context_service import repository_context_service
-from app.services.repository_service import repository_service
 
 logger = logging.getLogger(__name__)
 
@@ -36,22 +37,12 @@ router = APIRouter(
 )
 
 
-def _resolve_repo_for_user(
-    db: Session,
-    repository_id: int,
-    user_id: int,
-):
-    repo = repository_service.get_repository_by_id(
-        db=db,
-        repository_id=repository_id,
-        user_id=user_id,
-    )
-    if repo is None:
+def _require_ad_hoc_developer(current_user: User) -> None:
+    if current_user.role not in ("admin", "developer"):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Repository {repository_id} not found.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions for this operation.",
         )
-    return repo
 
 
 @router.post(
@@ -62,31 +53,50 @@ def _resolve_repo_for_user(
 def generate_repository_context(
     request: RepositoryContextRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Build structured RepositoryContext from submitted files or a GitHub branch."""
+    required_perm = PERM_REVIEW_RUN if request.index_for_rag else PERM_INTELLIGENCE_READ
+    full_name = (
+        f"{request.owner}/{request.repo_name}"
+        if request.owner and request.repo_name
+        else (request.repository if request.repository != "local/repository" else None)
+    )
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        repository_id=request.repository_id,
+        full_name=full_name,
+        permission=required_perm,
+        require_active_repo=request.index_for_rag,
+        require_found=(request.repository_id is not None),
+    )
+    if repo is None or repo.organization_id is None:
+        _require_ad_hoc_developer(current_user)
+
     try:
-        target_repo_id: int | None = None
+        target_repo_id: int | None = repo.id if repo is not None else None
         if request.files:
             raw_files = [f.model_dump() for f in request.files]
             ctx = repository_context_service.build_context_from_files(
-                repository=request.repository,
+                repository=repo.full_name if repo is not None else request.repository,
                 branch=request.branch,
                 commit_sha=request.commit_sha,
                 files=raw_files,
             )
             files_to_index = raw_files
-            owned_repo = repository_service.get_repository_by_full_name(
-                db=db,
-                full_name=request.repository,
-                user_id=current_user.id,
-            )
-            if owned_repo is not None:
-                target_repo_id = owned_repo.id
         else:
-            assert request.owner and request.repo_name
-            with github_token_scope(gh_token):
+            if not request.owner or not request.repo_name:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="owner and repo_name are required.")
+            scoped_token = resolve_repo_github_token(
+                db,
+                repo=repo,
+                fallback_gh_token=gh_token,
+                required_capability="contents",
+                required_level="read",
+            )
+            with github_token_scope(scoped_token):
                 snapshot = github_services.get_repository_snapshot(
                     owner=request.owner,
                     repo_name=request.repo_name,
@@ -100,26 +110,19 @@ def generate_repository_context(
                 files=files_to_index,
                 manifests=snapshot.get("manifests", []),
             )
-            owned_repo = repository_service.get_repository_by_full_name(
-                db=db,
-                full_name=snapshot["full_name"],
-                user_id=current_user.id,
-            )
-            if owned_repo is not None:
-                target_repo_id = owned_repo.id
 
         if request.index_for_rag and files_to_index:
             if target_repo_id is None and request.repository != "local/repository":
-                # Only index under an owned repository to preserve strict tenant isolation.
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Owned repository '{ctx.repository}' not found for RAG indexing.",
+                    detail=f"Authorized repository '{ctx.repository}' not found for RAG indexing.",
                 )
             rag_service.index_files(
                 repository_name=ctx.repository,
                 branch=ctx.branch,
                 commit_sha=ctx.commit_sha,
                 files=files_to_index,
+                organization_id=repo.organization_id if repo is not None else None,
                 repository_id=target_repo_id,
                 db=db,
             )
@@ -150,12 +153,27 @@ def get_repository_architecture(
     branch: Annotated[str, Query(min_length=1, max_length=255)] = "main",
 ):
     """Retrieve repository architecture summary, dependency counts, and conventions."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        repository_id=repository_id,
+        permission=PERM_INTELLIGENCE_READ,
+        require_found=True,
+    )
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="contents",
+        required_level="read",
+    )
     try:
-        repo = _resolve_repo_for_user(db, repository_id, current_user.id)
         if "/" not in repo.full_name:
             raise ValueError(f"Invalid repository full_name: {repo.full_name}")
         owner, repo_name = repo.full_name.split("/", 1)
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             snapshot = github_services.get_repository_snapshot(
                 owner=owner,
                 repo_name=repo_name,
@@ -209,27 +227,32 @@ def semantic_code_search(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ):
-    """Run commit- and repository-isolated semantic code search for owned repositories."""
-    try:
-        if request.repository_id is not None:
-            repo = _resolve_repo_for_user(db, request.repository_id, current_user.id)
-        else:
-            assert request.repository_name
-            repo = repository_service.get_repository_by_full_name(
-                db=db,
-                full_name=request.repository_name,
-                user_id=current_user.id,
-            )
-            if repo is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Repository '{request.repository_name}' not found.",
-                )
+    """Run commit- and repository-isolated semantic code search for authorized repositories."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        repository_id=request.repository_id,
+        full_name=request.repository_name,
+        permission=PERM_INTELLIGENCE_READ,
+        require_found=True,
+    )
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
 
+    try:
         repo_name = repo.full_name
         raw_files = [f.model_dump() for f in request.files] if request.files else []
         if raw_files:
-            if current_user.role not in ("admin", "developer"):
+            if repo.organization_id is not None:
+                authorize_repository_target(
+                    db,
+                    current_user=current_user,
+                    repository_id=repo.id,
+                    permission=PERM_REVIEW_RUN,
+                    require_active_repo=True,
+                    require_found=True,
+                )
+            elif current_user.role not in ("admin", "developer"):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Insufficient permissions to index repository files.",
@@ -239,6 +262,7 @@ def semantic_code_search(
                 branch=request.branch,
                 commit_sha=request.commit_sha,
                 files=raw_files,
+                organization_id=repo.organization_id,
                 repository_id=repo.id,
                 db=db,
             )
@@ -257,6 +281,7 @@ def semantic_code_search(
                 top_k=request.top_k,
                 db=db,
                 repository_id=repo.id,
+                organization_id=repo.organization_id,
             )
         else:
             results = rag_service.search(
@@ -266,6 +291,7 @@ def semantic_code_search(
                 top_k=request.top_k,
                 db=db,
                 repository_id=repo.id,
+                organization_id=repo.organization_id,
             )
 
         return SemanticSearchResponse(
@@ -291,22 +317,48 @@ def semantic_code_search(
 )
 def run_cross_file_review(
     request: CrossFileReviewRequest,
-    _current_user: Annotated[User, Depends(require_developer)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Analyze cross-file bugs, security taints, conventions, and codebase recommendations."""
+    full_name = (
+        f"{request.owner}/{request.repo_name}"
+        if request.owner and request.repo_name
+        else (request.repository if request.repository != "local/repository" else None)
+    )
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        repository_id=request.repository_id,
+        full_name=full_name,
+        permission=PERM_REVIEW_RUN,
+        require_active_repo=True,
+        require_found=(request.repository_id is not None),
+    )
+    if repo is None or repo.organization_id is None:
+        _require_ad_hoc_developer(current_user)
+
     try:
         if request.files:
             raw_files = [f.model_dump() for f in request.files]
             ctx = repository_context_service.build_context_from_files(
-                repository=request.repository,
+                repository=repo.full_name if repo is not None else request.repository,
                 branch=request.branch,
                 commit_sha=request.commit_sha,
                 files=raw_files,
             )
         else:
-            assert request.owner and request.repo_name
-            with github_token_scope(gh_token):
+            if not request.owner or not request.repo_name:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="owner and repo_name are required.")
+            scoped_token = resolve_repo_github_token(
+                db,
+                repo=repo,
+                fallback_gh_token=gh_token,
+                required_capability="contents",
+                required_level="read",
+            )
+            with github_token_scope(scoped_token):
                 snapshot = github_services.get_repository_snapshot(
                     owner=request.owner,
                     repo_name=request.repo_name,
@@ -326,6 +378,8 @@ def run_cross_file_review(
             files=raw_files,
             focus_files=request.focus_files,
         )
+    except HTTPException:
+        raise
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except Exception as exc:

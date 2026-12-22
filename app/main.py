@@ -5,13 +5,19 @@ from app.api.routes import (
     admin,
     auth,
     github,
+    github_app,
     health,
     history,
     intelligence,
+    invitations,
     jobs,
+    me,
     memory,
     metrics,
+    organizations,
+    repositories,
     review,
+    webhooks,
 )
 from app.config import settings
 from app.core.logging import configure_logging
@@ -22,6 +28,7 @@ from app.core.reliability import (
     register_exception_handlers,
 )
 from app.core.security import (
+    CsrfOriginMiddleware,
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
     install_secret_log_filter,
@@ -47,6 +54,7 @@ register_exception_handlers(app)
 
 # Middleware stack (added innermost -> outermost so CORS & security headers apply to all responses).
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CsrfOriginMiddleware)
 app.add_middleware(
     RequestSizeLimitMiddleware,
     max_bytes=settings.MAX_REQUEST_BODY_BYTES,
@@ -67,8 +75,14 @@ app.add_middleware(
 
 _FEATURE_ROUTERS = (
     auth.router,
+    me.router,
     admin.router,
+    organizations.router,
+    github_app.router,
+    repositories.router,
+    invitations.router,
     github.router,
+    webhooks.router,
     review.router,
     history.router,
     jobs.router,

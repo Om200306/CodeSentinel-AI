@@ -19,6 +19,13 @@ class CodeChunk(Base):
             "commit_sha",
             "file_path",
         ),
+        Index("ix_code_chunks_repo_id_commit", "repository_id", "commit_sha"),
+        Index(
+            "ix_code_chunks_repo_id_commit_file",
+            "repository_id",
+            "commit_sha",
+            "file_path",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -5,14 +5,24 @@ import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { LoadingState } from "@/components/common/LoadingState";
 import { AppShell } from "@/components/layout/AppShell";
 import { AuthProvider } from "@/context/AuthContext";
+import { TenantProvider } from "@/context/TenantContext";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { AuthCallback } from "@/pages/AuthCallback";
 import { Dashboard } from "@/pages/Dashboard";
 import { Login } from "@/pages/Login";
 
+const Organizations = lazy(() =>
+  import("@/pages/Organizations").then((m) => ({ default: m.Organizations })),
+);
 const Repositories = lazy(() =>
   import("@/pages/Repositories").then((m) => ({ default: m.Repositories })),
+);
+const RepositoryDetails = lazy(() =>
+  import("@/pages/RepositoryDetails").then((m) => ({ default: m.RepositoryDetails })),
+);
+const Invitations = lazy(() =>
+  import("@/pages/Invitations").then((m) => ({ default: m.Invitations })),
 );
 const PullRequests = lazy(() =>
   import("@/pages/PullRequests").then((m) => ({ default: m.PullRequests })),
@@ -58,11 +68,45 @@ export function App() {
                 <Route
                   element={
                     <ProtectedRoute>
-                      <AppShell />
+                      <TenantProvider>
+                        <AppShell />
+                      </TenantProvider>
                     </ProtectedRoute>
                   }
                 >
                   <Route path="/" element={<Dashboard />} />
+                  <Route
+                    path="/organizations"
+                    element={
+                      <LazyPage>
+                        <Organizations />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/repositories/:repoId"
+                    element={
+                      <LazyPage>
+                        <RepositoryDetails />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/invitations"
+                    element={
+                      <LazyPage>
+                        <Invitations />
+                      </LazyPage>
+                    }
+                  />
+                  <Route
+                    path="/invitations/accept"
+                    element={
+                      <LazyPage>
+                        <Invitations />
+                      </LazyPage>
+                    }
+                  />
                   <Route
                     path="/repositories"
                     element={

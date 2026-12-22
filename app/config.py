@@ -10,6 +10,14 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
 
     GITHUB_TOKEN: str = ""
+    ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK: bool = False
+
+    # GitHub App Integration (Phase 8)
+    GITHUB_APP_ID: str
+    GITHUB_APP_SLUG: str 
+    GITHUB_APP_PRIVATE_KEY: str
+    GITHUB_APP_PRIVATE_KEY_PATH: str
+    GITHUB_WEBHOOK_SECRET: str
 
     # Application Authentication & GitHub OAuth (Phase 14)
     JWT_SECRET_KEY: str = ""
@@ -27,8 +35,12 @@ class Settings(BaseSettings):
     ALLOWED_REDIRECT_URIS: str = "http://localhost:5173,http://127.0.0.1:5173"
     AUTH_COOKIE_SECURE: bool = False
     AUTH_COOKIE_SAMESITE: str = "lax"
-    ALLOW_GITHUB_PAT_BEARER: bool = True
+    ALLOW_GITHUB_PAT_BEARER: bool = False
+    AUTH_REVOCATION_FAIL_CLOSED: bool = False
     MAX_REQUEST_BODY_BYTES: int = 5_242_880
+    CSRF_PROTECTION_ENABLED: bool = True
+    AUDIT_LOG_RETENTION_DAYS: int = 365
+    PRIVATE_REPO_DATA_RETENTION_DAYS: int = 90
     ALLOW_UNTRUSTED_REPO_ESLINT_CONFIG: bool = False
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_DEFAULT_PER_MINUTE: int = 120
@@ -51,6 +63,16 @@ class Settings(BaseSettings):
     CELERY_MAX_TASKS_PER_CHILD: int = 50
     JOB_STUCK_TIMEOUT_SECONDS: int = 900
     BOOTSTRAP_ADMIN_USERNAMES: str = ""
+    BOOTSTRAP_SUPER_ADMIN_GITHUB_IDS: str = ""
+
+    # Invitations & Email Delivery (Phase 7)
+    INVITATION_EXPIRE_DAYS: int = 7
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = "noreply@codesentinel.local"
+    SMTP_USE_TLS: bool = True
 
     LLM_PROVIDER: str = "ollama"
 
@@ -211,12 +233,32 @@ class Settings(BaseSettings):
         return origins
 
     @property
+    def effective_revocation_fail_closed(self) -> bool:
+        return bool(self.AUTH_REVOCATION_FAIL_CLOSED or self.is_production)
+
+    @property
     def bootstrap_admin_set(self) -> set[str]:
         return {
             name.strip().lower()
             for name in self.BOOTSTRAP_ADMIN_USERNAMES.split(",")
             if name.strip()
         }
+
+    @property
+    def bootstrap_super_admin_github_ids_set(self) -> set[int]:
+        ids: set[int] = set()
+        for raw in self.BOOTSTRAP_SUPER_ADMIN_GITHUB_IDS.split(","):
+            cleaned = raw.strip()
+            if cleaned.isdigit():
+                ids.add(int(cleaned))
+        return ids
+
+    def is_bootstrap_super_admin(self, *, github_user_id: int, username: str) -> bool:
+        """Determine if an authenticating GitHub identity should be bootstrapped as Super Admin."""
+        if github_user_id in self.bootstrap_super_admin_github_ids_set:
+            return True
+        # Username-based bootstrap is restricted to non-production to prevent handle-rename attacks.
+        return bool(not self.is_production and username.strip().lower() in self.bootstrap_admin_set)
 
     def resolve_llm_api_key(self, provider_name: str) -> str:
         """Resolve API key for a provider, preferring unified LLM_API_KEY for LLM_PROVIDER."""
@@ -305,6 +347,139 @@ class Settings(BaseSettings):
             item.strip().lower()
             for item in self.LLM_PRIVATE_REPO_ALLOWED_PROVIDERS.split(",")
             if item.strip()
+        }
+
+    def evaluate_production_security(self) -> dict[str, object]:
+        """Evaluate non-secret security posture checks before onboarding external users."""
+        jwt_ok = len((self.JWT_SECRET_KEY or "").strip()) >= 32
+        enc_ok = len((self.GITHUB_TOKEN_ENCRYPTION_KEY or "").strip()) >= 32
+        cookie_secure_ok = bool(self.AUTH_COOKIE_SECURE or self.is_production)
+        pat_disabled = not bool(self.ALLOW_GITHUB_PAT_BEARER)
+        global_fallback_disabled = not bool(self.ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK)
+        rate_limit_ok = bool(self.RATE_LIMIT_ENABLED)
+        csrf_ok = bool(self.CSRF_PROTECTION_ENABLED)
+        cors_origins = self.cors_origins_list
+        cors_ok = bool(cors_origins) and "*" not in cors_origins
+        webhook_ok = not bool((self.GITHUB_APP_ID or "").strip()) or bool(
+            (self.GITHUB_WEBHOOK_SECRET or "").strip()
+        )
+        bootstrap_id_ok = (not self.is_production) or bool(
+            self.bootstrap_super_admin_github_ids_set
+        )
+        retention_ok = (
+            int(self.AUDIT_LOG_RETENTION_DAYS) >= 30
+            and int(self.PRIVATE_REPO_DATA_RETENTION_DAYS) >= 1
+        )
+
+        checks = [
+            {
+                "id": "jwt_secret_strength",
+                "label": "Strong JWT signing secret (>= 32 chars)",
+                "status": "pass" if jwt_ok else "fail",
+                "severity": "critical",
+                "detail": "JWT_SECRET_KEY meets minimum entropy length."
+                if jwt_ok
+                else "Set JWT_SECRET_KEY to at least 32 random characters.",
+            },
+            {
+                "id": "github_token_encryption_key",
+                "label": "Dedicated GitHub token encryption key (>= 32 chars)",
+                "status": "pass" if enc_ok else "fail",
+                "severity": "critical",
+                "detail": "GITHUB_TOKEN_ENCRYPTION_KEY is configured."
+                if enc_ok
+                else "Set GITHUB_TOKEN_ENCRYPTION_KEY to at least 32 random characters.",
+            },
+            {
+                "id": "secure_auth_cookies",
+                "label": "Secure HttpOnly auth cookies",
+                "status": "pass" if cookie_secure_ok else "warn",
+                "severity": "high",
+                "detail": "Secure cookie flag is enforced."
+                if cookie_secure_ok
+                else "Enable AUTH_COOKIE_SECURE=true in HTTPS deployments.",
+            },
+            {
+                "id": "pat_bearer_disabled",
+                "label": "Legacy PAT bearer login disabled",
+                "status": "pass" if pat_disabled else ("fail" if self.is_production else "warn"),
+                "severity": "high",
+                "detail": "Bearer authentication accepts signed session JWTs only."
+                if pat_disabled
+                else "Disable ALLOW_GITHUB_PAT_BEARER=false before production onboarding.",
+            },
+            {
+                "id": "global_token_fallback_disabled",
+                "label": "Global GITHUB_TOKEN fallback disabled",
+                "status": "pass" if global_fallback_disabled else "fail",
+                "severity": "critical",
+                "detail": "Tenant/installation-scoped GitHub credentials only."
+                if global_fallback_disabled
+                else "Disable ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK=false to preserve tenant isolation.",
+            },
+            {
+                "id": "csrf_origin_protection",
+                "label": "CSRF Origin/Referer protection enabled",
+                "status": "pass" if csrf_ok else "fail",
+                "severity": "high",
+                "detail": "Cookie-authenticated state changes verify trusted origins."
+                if csrf_ok
+                else "Enable CSRF_PROTECTION_ENABLED=true.",
+            },
+            {
+                "id": "rate_limiting_enabled",
+                "label": "Distributed API rate limiting enabled",
+                "status": "pass" if rate_limit_ok else "fail",
+                "severity": "high",
+                "detail": "Rate limiting active across auth, review, and standard endpoints."
+                if rate_limit_ok
+                else "Enable RATE_LIMIT_ENABLED=true.",
+            },
+            {
+                "id": "cors_origin_restriction",
+                "label": "Explicit non-wildcard CORS origins",
+                "status": "pass" if cors_ok else "fail",
+                "severity": "high",
+                "detail": f"{len(cors_origins)} explicit origin(s) allowed."
+                if cors_ok
+                else "Remove wildcard '*' and configure explicit CORS_ORIGINS.",
+            },
+            {
+                "id": "github_webhook_signature",
+                "label": "GitHub App webhook HMAC secret configured",
+                "status": "pass" if webhook_ok else "fail",
+                "severity": "high",
+                "detail": "Webhook signature verification is configured."
+                if webhook_ok
+                else "Set GITHUB_WEBHOOK_SECRET when GITHUB_APP_ID is configured.",
+            },
+            {
+                "id": "super_admin_id_bootstrap",
+                "label": "Immutable GitHub user ID Super Admin bootstrap",
+                "status": "pass" if bootstrap_id_ok else "warn",
+                "severity": "medium",
+                "detail": "Bootstrap Super Admin relies on immutable GitHub numeric IDs."
+                if bootstrap_id_ok
+                else "Configure BOOTSTRAP_SUPER_ADMIN_GITHUB_IDS for production.",
+            },
+            {
+                "id": "retention_policies",
+                "label": "Audit log & private repo data retention policy",
+                "status": "pass" if retention_ok else "warn",
+                "severity": "medium",
+                "detail": (
+                    f"Audit logs retained {self.AUDIT_LOG_RETENTION_DAYS}d; "
+                    f"private repo data {self.PRIVATE_REPO_DATA_RETENTION_DAYS}d."
+                ),
+            },
+        ]
+        failed = sum(1 for item in checks if item["status"] == "fail")
+        return {
+            "environment": self.APP_ENV,
+            "ready_for_external_users": failed == 0,
+            "audit_log_retention_days": int(self.AUDIT_LOG_RETENTION_DAYS),
+            "private_repo_data_retention_days": int(self.PRIVATE_REPO_DATA_RETENTION_DAYS),
+            "checks": checks,
         }
 
     model_config = SettingsConfigDict(

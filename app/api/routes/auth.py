@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
 from app.config import settings
+from app.core.security import resolve_client_ip
 from app.database.session import get_db
 from app.models import User
 from app.schemas.auth import (
@@ -18,6 +19,7 @@ from app.schemas.auth import (
     RefreshTokenRequest,
     TokenResponse,
 )
+from app.services.audit_service import audit_service
 from app.services.auth_service import (
     ACCESS_COOKIE_NAME,
     REFRESH_COOKIE_NAME,
@@ -38,8 +40,10 @@ def _to_user_response(user: User) -> AuthenticatedUserResponse:
         github_user_id=user.github_user_id,
         username=user.username,
         email=user.email,
+        email_verified=bool(getattr(user, "email_verified", False)),
         avatar_url=user.avatar_url,
         role=user.role,  # type: ignore[arg-type]
+        platform_role=getattr(user, "platform_role", "user"),  # type: ignore[arg-type]
         is_active=user.is_active,
         has_github_token=bool(user.encrypted_github_token),
         last_login_at=user.last_login_at,
@@ -113,18 +117,34 @@ def github_oauth_callback(
     response_mode: Annotated[Literal["redirect", "json"], Query()] = "redirect",
 ):
     """Handle GitHub OAuth callback, issue HttpOnly session cookies, and redirect safely."""
+    client_ip = resolve_client_ip(request)
     try:
         user, access_token, refresh_token, redirect_uri = auth_service.complete_github_oauth(
             db=db,
             code=code,
             state=state,
             user_agent=request.headers.get("user-agent"),
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except (ValueError, PermissionError) as exc:
+        audit_service.record_audit_event(
+            db,
+            actor_user_id=None,
+            organization_id=None,
+            repository_id=None,
+            action="auth.oauth_login_failed",
+            target_type="auth",
+            target_id="github_oauth",
+            metadata={"reason": str(exc)},
+            ip_address=client_ip,
+        )
+        db.commit()
+        code_status = (
+            status.HTTP_400_BAD_REQUEST
+            if isinstance(exc, ValueError)
+            else status.HTTP_403_FORBIDDEN
+        )
+        raise HTTPException(status_code=code_status, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
@@ -132,6 +152,19 @@ def github_oauth_callback(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to persist authenticated session.",
         ) from exc
+
+    audit_service.record_audit_event(
+        db,
+        actor_user_id=user.id,
+        organization_id=None,
+        repository_id=None,
+        action="auth.oauth_login_succeeded",
+        target_type="user",
+        target_id=str(user.id),
+        metadata={"username": user.username},
+        ip_address=client_ip,
+    )
+    db.commit()
 
     if response_mode == "json":
         _set_auth_cookies(response, access_token, refresh_token)
@@ -159,18 +192,34 @@ def github_oauth_exchange(
     db: Annotated[Session, Depends(get_db)],
 ):
     """Exchange a GitHub OAuth code and validated state for CodeSentinel JWT + refresh tokens."""
+    client_ip = resolve_client_ip(request)
     try:
         user, access_token, refresh_token, _redirect_uri = auth_service.complete_github_oauth(
             db=db,
             code=payload.code,
             state=payload.state,
             user_agent=request.headers.get("user-agent"),
-            ip_address=request.client.host if request.client else None,
+            ip_address=client_ip,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except (ValueError, PermissionError) as exc:
+        audit_service.record_audit_event(
+            db,
+            actor_user_id=None,
+            organization_id=None,
+            repository_id=None,
+            action="auth.oauth_login_failed",
+            target_type="auth",
+            target_id="github_oauth",
+            metadata={"reason": str(exc)},
+            ip_address=client_ip,
+        )
+        db.commit()
+        code_status = (
+            status.HTTP_400_BAD_REQUEST
+            if isinstance(exc, ValueError)
+            else status.HTTP_403_FORBIDDEN
+        )
+        raise HTTPException(status_code=code_status, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
@@ -178,6 +227,19 @@ def github_oauth_exchange(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to persist authenticated session.",
         ) from exc
+
+    audit_service.record_audit_event(
+        db,
+        actor_user_id=user.id,
+        organization_id=None,
+        repository_id=None,
+        action="auth.oauth_login_succeeded",
+        target_type="user",
+        target_id=str(user.id),
+        metadata={"username": user.username},
+        ip_address=client_ip,
+    )
+    db.commit()
 
     _set_auth_cookies(response, access_token, refresh_token)
     return TokenResponse(
@@ -230,6 +292,18 @@ def refresh_access_token(
             detail="Failed to refresh session.",
         ) from exc
 
+    audit_service.record_audit_event(
+        db,
+        actor_user_id=user.id,
+        organization_id=None,
+        repository_id=None,
+        action="auth.token_refreshed",
+        target_type="user",
+        target_id=str(user.id),
+        metadata={},
+        ip_address=resolve_client_ip(request),
+    )
+    db.commit()
     _set_auth_cookies(response, access_token, new_refresh)
     return TokenResponse(
         access_token=access_token,
@@ -276,6 +350,18 @@ def logout(
             refresh_token=raw_refresh,
             access_jti=access_jti,
         )
+        audit_service.record_audit_event(
+            db,
+            actor_user_id=None,
+            organization_id=None,
+            repository_id=None,
+            action="auth.logout",
+            target_type="auth_session",
+            target_id=access_jti or "refresh",
+            metadata={"had_refresh_token": bool(raw_refresh)},
+            ip_address=resolve_client_ip(request),
+        )
+        db.commit()
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

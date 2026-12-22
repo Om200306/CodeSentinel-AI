@@ -227,7 +227,7 @@ def test_github_oauth_login_state_validation_exchange_encryption_refresh_and_log
 def test_rbac_viewer_developer_admin_and_admin_endpoints(auth_client_db):
     client, db = auth_client_db
 
-    admin = User(github_user_id=1, username="superadmin", role="admin", is_active=True)
+    admin = User(github_user_id=1, username="superadmin", role="admin", platform_role="super_admin", is_active=True)
     dev = User(github_user_id=2, username="dev_user", role="developer", is_active=True)
     viewer = User(github_user_id=3, username="viewer_user", role="viewer", is_active=True)
     db.add_all([admin, dev, viewer])

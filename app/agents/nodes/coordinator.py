@@ -17,6 +17,7 @@ from app.agents.token_budget import (
     prioritize_files_for_review,
 )
 from app.config import settings
+from app.models import Repository
 from app.schemas.multi_agent import AgentTelemetryItem, RemediationStep
 from app.schemas.repository_context import RepositoryContext
 from app.schemas.review_memory import MemoryRevalidationSummary
@@ -94,6 +95,7 @@ def coordinator_prepare_node(
                 top_k=8,
                 db=db,
                 repository_id=state.get("repository_id"),
+                organization_id=state.get("organization_id"),
             )
             retrieved_chunks = deduplicate_rag_chunks([h.model_dump() for h in hits], max_items=8)
             rag_status = {
@@ -123,6 +125,11 @@ def coordinator_prepare_node(
     memory_summary_dict = state.get("memory_summary")
     if memory_summary_dict is None and state.get("repository_id") is not None and db is not None:
         try:
+            state_org_id = state.get("organization_id")
+            if state_org_id is not None:
+                repo_obj = db.get(Repository, int(state["repository_id"]))
+                if repo_obj is None or repo_obj.organization_id != state_org_id:
+                    raise PermissionError("Repository organization mismatch for review memory access.")
             mem_summary = review_memory_service.retrieve_and_revalidate(
                 db=db,
                 repository_id=int(state["repository_id"]),

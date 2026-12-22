@@ -4,6 +4,7 @@ from typing import Any
 
 from celery.exceptions import SoftTimeLimitExceeded
 from github.GithubException import GithubException
+from sqlalchemy import func, select
 
 try:
     from redis.exceptions import RedisError
@@ -18,8 +19,10 @@ from app.config import settings
 from app.core.logging import log_context, set_log_context
 from app.core.metrics import metrics_registry
 from app.database.session import SessionLocal
-from app.models import User
+from app.models import GitHubInstallation, Repository, User
 from app.services.auth_service import auth_service
+from app.services.authorization_service import PERM_REVIEW_RUN, authorization_service
+from app.services.github_app_service import github_app_service
 from app.services.github_service import github_services, github_token_scope
 from app.services.job_service import (
     STAGE_PROGRESS_MAP,
@@ -170,6 +173,125 @@ def _handle_task_exception(
     raise exc
 
 
+
+def _resolve_worker_execution_context(
+    db: Any,
+    *,
+    user_id: int,
+    owner: str,
+    repo_name: str,
+    existing_job: Any = None,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
+    required_capabilities: tuple[str, ...] = ("contents",),
+) -> tuple[User, Repository | None, str | None, int | None]:
+    """Validate initiating user, repo membership, and installation credentials at worker execution time."""
+    user = db.get(User, user_id)
+    if user is None:
+        raise LookupError("Authenticated user record not found.")
+    if not user.is_active:
+        raise PermissionError("User account is deactivated.")
+
+    effective_repo_id = (
+        repository_id
+        if repository_id is not None
+        else (existing_job.repository_id if existing_job is not None else None)
+    )
+    effective_org_id = (
+        organization_id
+        if organization_id is not None
+        else (existing_job.organization_id if existing_job is not None else None)
+    )
+
+    repo: Repository | None = None
+    if effective_repo_id is not None:
+        repo = db.get(Repository, effective_repo_id)
+        if repo is None:
+            raise LookupError("Target repository not found.")
+    else:
+        norm = f"{owner.strip()}/{repo_name.strip()}".lower()
+        repo = db.scalar(
+            select(Repository).where(
+                Repository.organization_id.is_not(None),
+                Repository.status != "disconnected",
+                func.lower(Repository.full_name) == norm,
+            )
+        )
+        if repo is None:
+            repo = db.scalar(
+                select(Repository).where(
+                    Repository.organization_id.is_(None),
+                    Repository.user_id == user.id,
+                    Repository.status != "disconnected",
+                    func.lower(Repository.full_name) == norm,
+                )
+            )
+
+    if repo is not None and repo.organization_id is not None:
+        if effective_org_id is not None and repo.organization_id != effective_org_id:
+            raise PermissionError("Repository does not match job organization context.")
+        authorization_service.check_repo_permission(
+            db,
+            user_id=user.id,
+            repository_id=repo.id,
+            permission=PERM_REVIEW_RUN,
+            require_active_repo=True,
+            use_cache=False,
+        )
+        set_log_context(organization_id=repo.organization_id)
+        if existing_job is not None and existing_job.organization_id != repo.organization_id:
+            existing_job.organization_id = repo.organization_id
+            db.commit()
+
+        token: str | None = None
+        if repo.github_installation_id is not None:
+            for cap in required_capabilities:
+                token = github_app_service.get_repository_installation_token(
+                    db,
+                    repository=repo,
+                    required_capability=cap,
+                    required_level="read",
+                )
+        else:
+            token = auth_service.decrypt_github_token(user.encrypted_github_token)
+        return user, repo, token, repo.organization_id
+
+    if effective_org_id is not None:
+        raise PermissionError("Legacy repository cannot execute in an organization context.")
+
+    if repo is not None:
+        if repo.status == "disconnected":
+            raise LookupError("Repository is disconnected.")
+        if repo.user_id != user.id:
+            raise PermissionError("Not authorized to review this repository.")
+
+    return user, repo, auth_service.decrypt_github_token(user.encrypted_github_token), None
+
+
+def _assert_org_context_still_authorized(
+    db: Any,
+    *,
+    repository: Repository,
+    user_id: int,
+) -> None:
+    """Re-verify org/repo/member/installation state right before persisting worker outputs."""
+    if repository.organization_id is None:
+        return
+    db.expire(repository)
+    authorization_service.check_repo_permission(
+        db,
+        user_id=user_id,
+        repository_id=repository.id,
+        permission=PERM_REVIEW_RUN,
+        require_active_repo=True,
+        use_cache=False,
+    )
+    if repository.github_installation_id is not None:
+        inst = db.get(GitHubInstallation, repository.github_installation_id)
+        if inst is None or inst.status != "active":
+            raise PermissionError("GitHub App installation is revoked or suspended.")
+
+
 @celery_app.task(
     name="codesentinel.tasks.repository_review",
     bind=True,
@@ -184,6 +306,8 @@ def repository_review_task(
     repo_name: str,
     branch: str = "main",
     user_id: int,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
     enable_multi_agent: bool = False,
     generate_tests: bool = True,
 ) -> dict[str, Any]:
@@ -192,7 +316,7 @@ def repository_review_task(
     started = time.monotonic()
     db = SessionLocal()
 
-    with log_context(job_id=task_id, user_id=user_id):
+    with log_context(job_id=task_id, user_id=user_id, organization_id=organization_id):
         try:
             return _execute_repository_review_task(
                 self,
@@ -202,6 +326,8 @@ def repository_review_task(
                 repo_name=repo_name,
                 branch=branch,
                 user_id=user_id,
+                organization_id=organization_id,
+                repository_id=repository_id,
                 enable_multi_agent=enable_multi_agent,
                 generate_tests=generate_tests,
                 started=started,
@@ -221,6 +347,8 @@ def _execute_repository_review_task(
     user_id: int,
     enable_multi_agent: bool,
     started: float,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
     generate_tests: bool = True,
 ) -> dict[str, Any]:
     current_stage = "Initializing review"
@@ -241,24 +369,30 @@ def _execute_repository_review_task(
         job_service.mark_started(db, task_id, stage=current_stage)
         report_progress = _make_progress_reporter(self, db, task_id)
 
-        user = db.get(User, user_id)
-        if user is None:
-            raise LookupError("Authenticated user record not found.")
-        if not user.is_active:
-            raise PermissionError("User account is deactivated.")
-
-        user_gh_token = auth_service.decrypt_github_token(user.encrypted_github_token)
+        user, pre_repo, scoped_gh_token, resolved_org_id = _resolve_worker_execution_context(
+            db,
+            user_id=user_id,
+            owner=owner,
+            repo_name=repo_name,
+            existing_job=existing_job,
+            organization_id=organization_id,
+            repository_id=repository_id,
+            required_capabilities=("contents",),
+        )
 
         current_stage = "Fetching repository data"
         report_progress(current_stage)
 
-        with github_token_scope(user_gh_token):
-            repository = repository_service.register_repository(
-                db=db,
-                owner=owner,
-                repo_name=repo_name,
-                user=user,
-            )
+        with github_token_scope(scoped_gh_token):
+            if pre_repo is not None and pre_repo.organization_id is not None:
+                repository = pre_repo
+            else:
+                repository = repository_service.register_repository(
+                    db=db,
+                    owner=owner,
+                    repo_name=repo_name,
+                    user=user,
+                )
             job_service.update_progress(
                 db,
                 task_id,
@@ -304,7 +438,9 @@ def _execute_repository_review_task(
                 "repository": repository.full_name,
                 "branch": branch,
                 "commit_sha": commit_sha,
+                "organization_id": resolved_org_id,
                 "repository_id": repository.id,
+                "user_id": user.id,
             })
             run_config = {"configurable": {"db": db}}
             try:
@@ -313,6 +449,7 @@ def _execute_repository_review_task(
                     branch=branch,
                     commit_sha=commit_sha,
                     files=source_files,
+                    organization_id=resolved_org_id,
                     repository_id=repository.id,
                     db=db,
                 )
@@ -343,6 +480,8 @@ def _execute_repository_review_task(
         llm_snapshot = llm_acc.snapshot()
         if llm_snapshot["calls"] > 0 and isinstance(report, dict):
             report["llm_telemetry"] = llm_snapshot
+
+        _assert_org_context_still_authorized(db, repository=repository, user_id=user.id)
 
         current_stage = "Saving results to PostgreSQL"
         report_progress(current_stage)
@@ -418,6 +557,8 @@ def pull_request_review_task(
     repo_name: str,
     pull_number: int,
     user_id: int,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
     enable_multi_agent: bool = False,
 ) -> dict[str, Any]:
     """Run an asynchronous PR analysis, generate comments, and save to PostgreSQL."""
@@ -425,7 +566,7 @@ def pull_request_review_task(
     started = time.monotonic()
     db = SessionLocal()
 
-    with log_context(job_id=task_id, user_id=user_id):
+    with log_context(job_id=task_id, user_id=user_id, organization_id=organization_id):
         try:
             return _execute_pull_request_review_task(
                 self,
@@ -435,6 +576,8 @@ def pull_request_review_task(
                 repo_name=repo_name,
                 pull_number=pull_number,
                 user_id=user_id,
+                organization_id=organization_id,
+                repository_id=repository_id,
                 enable_multi_agent=enable_multi_agent,
                 started=started,
             )
@@ -453,6 +596,8 @@ def _execute_pull_request_review_task(
     user_id: int,
     enable_multi_agent: bool,
     started: float,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
 ) -> dict[str, Any]:
     current_stage = "Initializing review"
     self = task
@@ -472,24 +617,30 @@ def _execute_pull_request_review_task(
         job_service.mark_started(db, task_id, stage=current_stage)
         report_progress = _make_progress_reporter(self, db, task_id)
 
-        user = db.get(User, user_id)
-        if user is None:
-            raise LookupError("Authenticated user record not found.")
-        if not user.is_active:
-            raise PermissionError("User account is deactivated.")
-
-        user_gh_token = auth_service.decrypt_github_token(user.encrypted_github_token)
+        user, pre_repo, scoped_gh_token, resolved_org_id = _resolve_worker_execution_context(
+            db,
+            user_id=user_id,
+            owner=owner,
+            repo_name=repo_name,
+            existing_job=existing_job,
+            organization_id=organization_id,
+            repository_id=repository_id,
+            required_capabilities=("contents", "pull_requests"),
+        )
 
         current_stage = "Fetching repository data"
         report_progress(current_stage)
 
-        with github_token_scope(user_gh_token):
-            repository = repository_service.register_repository(
-                db=db,
-                owner=owner,
-                repo_name=repo_name,
-                user=user,
-            )
+        with github_token_scope(scoped_gh_token):
+            if pre_repo is not None and pre_repo.organization_id is not None:
+                repository = pre_repo
+            else:
+                repository = repository_service.register_repository(
+                    db=db,
+                    owner=owner,
+                    repo_name=repo_name,
+                    user=user,
+                )
             job_service.update_progress(
                 db,
                 task_id,
@@ -516,7 +667,9 @@ def _execute_pull_request_review_task(
                 pr_data,
                 on_progress=_stage_hook,
                 enable_multi_agent=True,
+                organization_id=resolved_org_id,
                 repository_id=repository.id,
+                user_id=user.id,
                 db=db,
                 repository_full_name=repository.full_name,
             )
@@ -525,6 +678,8 @@ def _execute_pull_request_review_task(
                 pr_data,
                 on_progress=_stage_hook,
             )
+
+        _assert_org_context_still_authorized(db, repository=repository, user_id=user.id)
 
         current_stage = "Saving results to PostgreSQL"
         report_progress(current_stage)

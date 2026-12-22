@@ -11,6 +11,12 @@ from app.models import (
     ReviewComment,
     TestExecution,
 )
+from app.services.authorization_service import (
+    PERM_PR_READ,
+    PERM_REVIEW_READ,
+    authorization_service,
+)
+from app.services.organization_service import organization_service
 from app.services.review_memory_service import review_memory_service
 
 
@@ -250,15 +256,25 @@ class ReviewHistoryService:
         user_id: int,
         limit: int = 20,
         offset: int = 0,
+        *,
+        organization_id: int | None = None,
     ) -> tuple[list[Repository], int]:
-        """Return paginated repositories owned by user_id and total count."""
+        """Return paginated repositories accessible to user_id and total count."""
+        if organization_id is not None:
+            organization_service.get_active_org_and_membership(
+                db, org_id=organization_id, user_id=user_id
+            )
+        access_filter = authorization_service.accessible_repository_filter(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         total = db.scalar(
-            select(func.count(Repository.id)).where(Repository.user_id == user_id)
+            select(func.count(Repository.id)).where(access_filter)
         ) or 0
         items = list(
             db.scalars(
                 select(Repository)
-                .where(Repository.user_id == user_id)
+                .where(access_filter)
                 .order_by(Repository.created_at.desc(), Repository.id.desc())
                 .limit(limit)
                 .offset(offset)
@@ -344,6 +360,7 @@ class ReviewHistoryService:
         db: Session,
         user_id: int,
         *,
+        organization_id: int | None = None,
         repository_id: int | None = None,
         pull_request_id: int | None = None,
         review_type: str | None = None,
@@ -351,13 +368,24 @@ class ReviewHistoryService:
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[Review], int]:
-        """Return paginated reviews across repositories owned by user_id with optional filters."""
+        """Return paginated reviews across repositories accessible to user_id."""
+        if organization_id is not None:
+            organization_service.get_active_org_and_membership(
+                db, org_id=organization_id, user_id=user_id
+            )
         if repository_id is not None:
-            self._get_owned_repository(db=db, repository_id=repository_id, user_id=user_id)
+            self._get_owned_repository(
+                db=db, repository_id=repository_id, user_id=user_id, permission=PERM_REVIEW_READ
+            )
         if pull_request_id is not None:
             self._get_owned_pull_request(db=db, pull_request_id=pull_request_id, user_id=user_id)
 
-        filters = [Repository.user_id == user_id]
+        filters = [
+            authorization_service.accessible_repository_filter(
+                user_id=user_id,
+                organization_id=organization_id,
+            )
+        ]
         if repository_id is not None:
             filters.append(Repository.id == repository_id)
         if pull_request_id is not None:
@@ -395,16 +423,31 @@ class ReviewHistoryService:
         )
         return items, total
 
-    def get_dashboard_summary(self, db: Session, user_id: int) -> dict:
+    def get_dashboard_summary(
+        self,
+        db: Session,
+        user_id: int,
+        *,
+        organization_id: int | None = None,
+    ) -> dict:
         """Compute real review, finding, and test execution metrics for user_id."""
+        if organization_id is not None:
+            organization_service.get_active_org_and_membership(
+                db, org_id=organization_id, user_id=user_id
+            )
+        access_filter = authorization_service.accessible_repository_filter(
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+
         total_repositories = db.scalar(
-            select(func.count(Repository.id)).where(Repository.user_id == user_id)
+            select(func.count(Repository.id)).where(access_filter)
         ) or 0
 
         total_pull_requests = db.scalar(
             select(func.count(PullRequest.id))
             .join(Repository, PullRequest.repository_id == Repository.id)
-            .where(Repository.user_id == user_id)
+            .where(access_filter)
         ) or 0
 
         user_reviews_subq = (
@@ -414,7 +457,7 @@ class ReviewHistoryService:
                 Repository,
                 func.coalesce(Review.repository_id, PullRequest.repository_id) == Repository.id,
             )
-            .where(Repository.user_id == user_id)
+            .where(access_filter)
             .subquery()
         )
 
@@ -478,7 +521,7 @@ class ReviewHistoryService:
                     joinedload(Review.repository),
                     selectinload(Review.findings),
                 )
-                .where(Repository.user_id == user_id)
+                .where(access_filter)
                 .order_by(Review.created_at.desc(), Review.id.desc())
                 .limit(10)
             )
@@ -523,14 +566,25 @@ class ReviewHistoryService:
         db: Session,
         user_id: int,
         github_repo_id: int,
+        *,
+        repository_id: int | None = None,
     ) -> dict[int, dict]:
-        """Return latest persisted review status keyed by PR number for an owned repo."""
-        repo = db.scalar(
-            select(Repository).where(
-                Repository.user_id == user_id,
-                Repository.github_repo_id == github_repo_id,
+        """Return latest persisted review status keyed by PR number for an accessible repo."""
+        access_filter = authorization_service.accessible_repository_filter(user_id=user_id)
+        if repository_id is not None:
+            repo = db.scalar(
+                select(Repository).where(
+                    Repository.id == repository_id,
+                    access_filter,
+                )
             )
-        )
+        else:
+            repo = db.scalar(
+                select(Repository).where(
+                    Repository.github_repo_id == github_repo_id,
+                    access_filter,
+                )
+            )
         if repo is None:
             return {}
 
@@ -577,12 +631,22 @@ class ReviewHistoryService:
         if review is None:
             raise LookupError("Review not found.")
 
-        owner_user_id = (
-            review.pull_request.repository.user_id
+        repo_obj = (
+            review.pull_request.repository
             if review.pull_request is not None
-            else (review.repository.user_id if review.repository is not None else None)
+            else review.repository
         )
-        if owner_user_id != user_id:
+        if repo_obj is None:
+            raise PermissionError("Not authorized to access this review.")
+        if repo_obj.organization_id is not None:
+            authorization_service.check_repo_permission(
+                db,
+                user_id=user_id,
+                repository_id=repo_obj.id,
+                permission=PERM_REVIEW_READ,
+            )
+            return review
+        if repo_obj.user_id != user_id:
             raise PermissionError("Not authorized to access this review.")
         return review
 
@@ -633,11 +697,23 @@ class ReviewHistoryService:
         db: Session,
         repository_id: int,
         user_id: int,
+        *,
+        permission: str = PERM_PR_READ,
     ) -> Repository:
         repository = db.scalar(
             select(Repository).where(Repository.id == repository_id)
         )
         if repository is None:
+            raise LookupError("Repository not found.")
+        if repository.organization_id is not None:
+            authorization_service.check_repo_permission(
+                db,
+                user_id=user_id,
+                repository_id=repository.id,
+                permission=permission,
+            )
+            return repository
+        if repository.status == "disconnected":
             raise LookupError("Repository not found.")
         if repository.user_id != user_id:
             raise PermissionError("Not authorized to access this repository.")
@@ -656,6 +732,14 @@ class ReviewHistoryService:
         )
         if pull_request is None:
             raise LookupError("Pull request not found.")
+        if pull_request.repository.organization_id is not None:
+            authorization_service.check_repo_permission(
+                db,
+                user_id=user_id,
+                repository_id=pull_request.repository_id,
+                permission=PERM_REVIEW_READ,
+            )
+            return pull_request
         if pull_request.repository.user_id != user_id:
             raise PermissionError("Not authorized to access this pull request.")
         return pull_request

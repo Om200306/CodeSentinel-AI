@@ -169,7 +169,7 @@ def test_task_idempotency_soft_time_limit_stuck_reaper_and_admin_endpoints(monke
     db = session_local()
 
     try:
-        admin = User(github_user_id=99, username="admin", role="admin", is_active=True)
+        admin = User(github_user_id=99, username="admin", role="admin", platform_role="super_admin", is_active=True)
         db.add(admin)
         db.commit()
 
@@ -344,7 +344,7 @@ def test_python_reset_db_script_modes_and_prod_guard(tmp_path, monkeypatch):
 
     res_data = reset_db.reset_and_upgrade_database(database_url=db_url, data_only=True)
     assert res_data["mode"] == "data_only"
-    assert res_data["alembic_head"] == "7a3c5e9b1d40"
+    assert res_data["alembic_head"] == "8b4d6f1a2c50"
     assert upgraded == ["head"]
 
     eng_check = create_engine(db_url)

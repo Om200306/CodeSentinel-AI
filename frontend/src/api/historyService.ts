@@ -7,6 +7,7 @@ import type {
 } from "@/types/api";
 
 export interface ListReviewsParams {
+  organization_id?: number;
   repository_id?: number;
   pull_request_id?: number;
   review_type?: string;
@@ -16,9 +17,10 @@ export interface ListReviewsParams {
 }
 
 export const historyService = {
-  async getDashboardSummary(): Promise<DashboardSummaryResponse> {
+  async getDashboardSummary(organizationId?: number): Promise<DashboardSummaryResponse> {
     const { data } = await apiClient.get<DashboardSummaryResponse>(
       "/history/dashboard",
+      organizationId !== undefined ? { params: { organization_id: organizationId } } : undefined,
     );
     return data;
   },
@@ -30,6 +32,9 @@ export const historyService = {
       limit: params.limit ?? 20,
       offset: params.offset ?? 0,
     };
+    if (params.organization_id !== undefined) {
+      queryParams.organization_id = params.organization_id;
+    }
     if (params.repository_id !== undefined) {
       queryParams.repository_id = params.repository_id;
     }

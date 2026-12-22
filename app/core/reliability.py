@@ -11,6 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import settings
 from app.core.logging import log_context
+from app.core.security import resolve_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,8 @@ class RequestContextAndTimeoutMiddleware(BaseHTTPMiddleware):
             else float(settings.REQUEST_TIMEOUT_SECONDS)
         )
 
-        with log_context(request_id=request_id):
+        client_ip = resolve_client_ip(request)
+        with log_context(request_id=request_id, ip_address=client_ip):
             try:
                 if timeout > 0:
                     response = await asyncio.wait_for(call_next(request), timeout=timeout)

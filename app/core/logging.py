@@ -22,6 +22,12 @@ _JOB_ID_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _REVIEW_ID_CTX: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "codesentinel_review_id", default=None
 )
+_ORG_ID_CTX: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "codesentinel_organization_id", default=None
+)
+_IP_ADDRESS_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "codesentinel_ip_address", default=None
+)
 
 
 def set_log_context(
@@ -30,6 +36,8 @@ def set_log_context(
     user_id: int | None = None,
     job_id: str | None = None,
     review_id: int | None = None,
+    organization_id: int | None = None,
+    ip_address: str | None = None,
 ) -> None:
     """Update active logging correlation fields in the current context."""
     if request_id is not None:
@@ -40,6 +48,10 @@ def set_log_context(
         _JOB_ID_CTX.set(job_id)
     if review_id is not None:
         _REVIEW_ID_CTX.set(review_id)
+    if organization_id is not None:
+        _ORG_ID_CTX.set(organization_id)
+    if ip_address is not None:
+        _IP_ADDRESS_CTX.set(ip_address)
 
 
 def get_log_context() -> dict[str, Any]:
@@ -49,6 +61,8 @@ def get_log_context() -> dict[str, Any]:
         "user_id": _USER_ID_CTX.get(),
         "job_id": _JOB_ID_CTX.get(),
         "review_id": _REVIEW_ID_CTX.get(),
+        "organization_id": _ORG_ID_CTX.get(),
+        "ip_address": _IP_ADDRESS_CTX.get(),
     }
 
 
@@ -59,6 +73,8 @@ def log_context(
     user_id: int | None = None,
     job_id: str | None = None,
     review_id: int | None = None,
+    organization_id: int | None = None,
+    ip_address: str | None = None,
 ) -> Iterator[None]:
     """Temporarily bind correlation IDs onto logs emitted within this block."""
     tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
@@ -70,6 +86,10 @@ def log_context(
         tokens.append((_JOB_ID_CTX, _JOB_ID_CTX.set(job_id)))
     if review_id is not None:
         tokens.append((_REVIEW_ID_CTX, _REVIEW_ID_CTX.set(review_id)))
+    if organization_id is not None:
+        tokens.append((_ORG_ID_CTX, _ORG_ID_CTX.set(organization_id)))
+    if ip_address is not None:
+        tokens.append((_IP_ADDRESS_CTX, _IP_ADDRESS_CTX.set(ip_address)))
     try:
         yield
     finally:
@@ -99,7 +119,7 @@ class StructuredJsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": message,
         }
-        for key in ("request_id", "user_id", "job_id", "review_id"):
+        for key in ("request_id", "user_id", "organization_id", "job_id", "review_id"):
             val = getattr(record, key, None)
             if val is not None:
                 payload[key] = val

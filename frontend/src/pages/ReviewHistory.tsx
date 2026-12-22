@@ -10,12 +10,15 @@ import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { LoadingState } from "@/components/common/LoadingState";
 import { Pagination } from "@/components/common/Pagination";
+import { useOptionalTenant } from "@/context/TenantContext";
 import type { RepositoryHistoryItem, ReviewHistoryItem } from "@/types/api";
 import { formatDateTime, shortSha } from "@/utils/formatters";
 
 const PAGE_SIZE = 15;
 
 export function ReviewHistory() {
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
   const [searchParams] = useSearchParams();
 
   const [repos, setRepos] = useState<RepositoryHistoryItem[]>([]);
@@ -37,12 +40,12 @@ export function ReviewHistory() {
 
   useEffect(() => {
     repositoryService
-      .listRegistered(100, 0)
+      .listRegistered(100, 0, activeOrgId ?? undefined)
       .then((res) => setRepos(res.items))
       .catch(() => {
         // Non-blocking; history list still loads.
       });
-  }, []);
+  }, [activeOrgId]);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -51,6 +54,7 @@ export function ReviewHistory() {
       const parsedRepo = Number(repositoryId);
       const parsedPr = Number(pullRequestId);
       const res = await historyService.listReviews({
+        organization_id: activeOrgId ?? undefined,
         repository_id:
           repositoryId && Number.isFinite(parsedRepo) ? parsedRepo : undefined,
         pull_request_id:
@@ -67,7 +71,7 @@ export function ReviewHistory() {
     } finally {
       setLoading(false);
     }
-  }, [repositoryId, pullRequestId, reviewType, statusFilter, offset]);
+  }, [activeOrgId, repositoryId, pullRequestId, reviewType, statusFilter, offset]);
 
   useEffect(() => {
     void loadHistory();

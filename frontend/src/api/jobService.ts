@@ -10,6 +10,8 @@ import type {
 } from "@/types/api";
 
 export interface ListJobsParams {
+  organization_id?: number;
+  repository_id?: number;
   status?: JobStatus | "";
   task_type?: string;
   limit?: number;
@@ -44,6 +46,12 @@ export const jobService = {
       limit: params.limit ?? 20,
       offset: params.offset ?? 0,
     };
+    if (params.organization_id !== undefined) {
+      queryParams.organization_id = params.organization_id;
+    }
+    if (params.repository_id !== undefined) {
+      queryParams.repository_id = params.repository_id;
+    }
     if (params.status) {
       queryParams.status = params.status;
     }

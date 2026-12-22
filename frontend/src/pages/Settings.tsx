@@ -8,6 +8,7 @@ import { Card } from "@/components/common/Card";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { LoadingState } from "@/components/common/LoadingState";
 import { useOptionalAuth } from "@/context/AuthContext";
+import { useOptionalTenant } from "@/context/TenantContext";
 import { useTheme } from "@/context/ThemeContext";
 import { useToast } from "@/context/ToastContext";
 import type { GitHubConnectionResponse, HealthResponse } from "@/types/api";
@@ -18,6 +19,7 @@ export function Settings() {
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
   const auth = useOptionalAuth();
+  const tenant = useOptionalTenant();
   const navigate = useNavigate();
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -201,9 +203,13 @@ export function Settings() {
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Role</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Platform &amp; Workspace Role</p>
               <p className="mt-1 font-medium uppercase text-sky-600 dark:text-sky-400">
-                {auth.user.role}
+                {auth.user.platform_role === "super_admin"
+                  ? "Super Admin"
+                  : tenant?.activeOrg
+                    ? `${tenant.activeOrg.name} (${tenant.activeOrg.my_org_role ?? "member"})`
+                    : auth.user.role}
               </p>
             </div>
             <div>

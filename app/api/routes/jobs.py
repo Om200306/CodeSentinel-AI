@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user, require_developer
+from app.api.dependencies import authorize_repository_target, get_current_user
 from app.api.routes.history import build_review_detail_response
 from app.celery_app import celery_app
 from app.database.session import get_db
@@ -20,6 +20,8 @@ from app.schemas.jobs import (
     PullRequestReviewJobRequest,
     RepositoryReviewJobRequest,
 )
+from app.services.audit_service import audit_service
+from app.services.authorization_service import PERM_REVIEW_RUN
 from app.services.job_service import ACTIVE_JOB_STATUSES, job_service
 from app.services.review_history_service import review_history_service
 from app.tasks.review_tasks import pull_request_review_task, repository_review_task
@@ -67,6 +69,8 @@ def _submit_review_job(
     celery_task,
     task_kwargs: dict,
     queued_message: str,
+    organization_id: int | None = None,
+    repository_id: int | None = None,
 ) -> JobSubmissionResponse:
     task_id = str(uuid4())
     try:
@@ -75,6 +79,8 @@ def _submit_review_job(
             task_id=task_id,
             task_type=task_type,
             user_id=current_user.id,
+            organization_id=organization_id,
+            repository_id=repository_id,
             payload=payload,
             dedup_key=dedup_key,
         )
@@ -111,6 +117,19 @@ def _submit_review_job(
             detail="Background task queue is unavailable.",
         ) from exc
 
+    if organization_id is not None:
+        audit_service.record_audit_event(
+            db,
+            actor_user_id=current_user.id,
+            organization_id=organization_id,
+            repository_id=repository_id,
+            action="job.submitted",
+            target_type="background_job",
+            target_id=job.task_id,
+            metadata={"task_type": task_type},
+        )
+        db.commit()
+
     return JobSubmissionResponse(
         job_id=job.task_id,
         status=job.status,
@@ -118,6 +137,32 @@ def _submit_review_job(
         task_type=job.task_type,
         deduplicated=False,
     )
+
+
+def _authorize_job_repo(
+    db: Session,
+    *,
+    current_user: User,
+    repository_id: int | None,
+    owner: str,
+    repo_name: str,
+):
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        repository_id=repository_id,
+        full_name=f"{owner}/{repo_name}",
+        permission=PERM_REVIEW_RUN,
+        require_active_repo=True,
+        require_found=(repository_id is not None),
+        legacy_missing_as_permission_error=True,
+    )
+    if (repo is None or repo.organization_id is None) and current_user.role not in ("admin", "developer"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this operation.",
+            )
+    return repo
 
 
 @router.post(
@@ -128,25 +173,38 @@ def _submit_review_job(
 def submit_repository_review(
     request: RepositoryReviewJobRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Enqueue an asynchronous repository code review job."""
+    repo = _authorize_job_repo(
+        db,
+        current_user=current_user,
+        repository_id=request.repository_id,
+        owner=request.owner,
+        repo_name=request.repo_name,
+    )
+    mt_repo_id = repo.id if repo is not None and repo.organization_id is not None else None
     dedup_key = job_service.build_dedup_key(
         task_type="repository_review",
         user_id=current_user.id,
         owner=request.owner,
         repo_name=request.repo_name,
         branch=request.branch,
+        repository_id=mt_repo_id,
     )
     return _submit_review_job(
         db=db,
         current_user=current_user,
         task_type="repository_review",
         dedup_key=dedup_key,
+        organization_id=repo.organization_id if repo is not None else None,
+        repository_id=repo.id if repo is not None else None,
         payload={
             "owner": request.owner,
             "repo_name": request.repo_name,
             "branch": request.branch,
+            **({"organization_id": repo.organization_id} if repo and repo.organization_id is not None else {}),
+            **({"repository_id": repo.id} if repo is not None else {}),
         },
         celery_task=repository_review_task,
         task_kwargs={
@@ -154,6 +212,7 @@ def submit_repository_review(
             "repo_name": request.repo_name,
             "branch": request.branch,
             "user_id": current_user.id,
+            **({"organization_id": repo.organization_id, "repository_id": repo.id} if repo is not None and repo.organization_id is not None else {}),
             **({"enable_multi_agent": True} if request.enable_multi_agent else {}),
             **({"generate_tests": False} if not request.generate_tests else {}),
         },
@@ -169,25 +228,38 @@ def submit_repository_review(
 def submit_pull_request_review(
     request: PullRequestReviewJobRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Enqueue an asynchronous pull request code review job."""
+    repo = _authorize_job_repo(
+        db,
+        current_user=current_user,
+        repository_id=request.repository_id,
+        owner=request.owner,
+        repo_name=request.repo_name,
+    )
+    mt_repo_id = repo.id if repo is not None and repo.organization_id is not None else None
     dedup_key = job_service.build_dedup_key(
         task_type="pull_request_review",
         user_id=current_user.id,
         owner=request.owner,
         repo_name=request.repo_name,
         pull_number=request.pull_number,
+        repository_id=mt_repo_id,
     )
     return _submit_review_job(
         db=db,
         current_user=current_user,
         task_type="pull_request_review",
         dedup_key=dedup_key,
+        organization_id=repo.organization_id if repo is not None else None,
+        repository_id=repo.id if repo is not None else None,
         payload={
             "owner": request.owner,
             "repo_name": request.repo_name,
             "pull_number": request.pull_number,
+            **({"organization_id": repo.organization_id} if repo and repo.organization_id is not None else {}),
+            **({"repository_id": repo.id} if repo is not None else {}),
         },
         celery_task=pull_request_review_task,
         task_kwargs={
@@ -195,6 +267,7 @@ def submit_pull_request_review(
             "repo_name": request.repo_name,
             "pull_number": request.pull_number,
             "user_id": current_user.id,
+            **({"organization_id": repo.organization_id, "repository_id": repo.id} if repo is not None and repo.organization_id is not None else {}),
             **({"enable_multi_agent": True} if request.enable_multi_agent else {}),
         },
         queued_message="Pull request review job submitted.",
@@ -209,16 +282,20 @@ def submit_pull_request_review(
 def list_jobs(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
+    organization_id: Annotated[int | None, Query()] = None,
+    repository_id: Annotated[int | None, Query()] = None,
     job_status: Annotated[str | None, Query(alias="status")] = None,
     task_type: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    """List paginated background jobs owned by the authenticated user."""
+    """List paginated background jobs accessible to the authenticated user."""
     try:
         items, total = job_service.list_jobs(
             db=db,
             user_id=current_user.id,
+            organization_id=organization_id,
+            repository_id=repository_id,
             status=job_status,
             task_type=task_type,
             limit=limit,
@@ -230,6 +307,16 @@ def list_jobs(
             offset=offset,
             items=[JobStatusResponse.model_validate(item) for item in items],
         )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -351,7 +438,7 @@ def get_job_result(
                 user_id=current_user.id,
             )
             review_detail = build_review_detail_response(review)
-        except LookupError:
+        except (LookupError, PermissionError):
             review_detail = None
 
     if resolved_status == "FAILURE":

@@ -18,7 +18,15 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
 import { LoadingState } from "@/components/common/LoadingState";
+import { ReadOnlyViewerBanner } from "@/components/auth/RequirePermission";
+import { useOptionalTenant } from "@/context/TenantContext";
 import { useToast } from "@/context/ToastContext";
+import {
+  PERM_MEMORY_CLEAR,
+  PERM_MEMORY_WRITE,
+  PERM_REVIEW_RUN,
+  useRepoPermissions,
+} from "@/hooks/usePermission";
 import type {
   CrossFileAnalysisResult,
   RepositoryArchitectureResponse,
@@ -29,6 +37,8 @@ import type {
 import { formatDateTime, splitFullName } from "@/utils/formatters";
 
 export function Intelligence() {
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
   const { showToast } = useToast();
 
   const [repos, setRepos] = useState<RepositoryHistoryItem[]>([]);
@@ -63,7 +73,7 @@ export function Intelligence() {
     let active = true;
     setLoadingRepos(true);
     repositoryService
-      .listRegistered(100, 0)
+      .listRegistered(100, 0, activeOrgId ?? undefined)
       .then((res) => {
         if (!active) return;
         setRepos(res.items);
@@ -80,12 +90,16 @@ export function Intelligence() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [activeOrgId]);
 
   const selectedRepo = useMemo(
     () => repos.find((r) => r.id === selectedRepoId) ?? null,
     [repos, selectedRepoId],
   );
+  const { role: selectedRepoRole, can: canSelectedRepo } = useRepoPermissions(selectedRepoId);
+  const canRunCrossFile = canSelectedRepo(PERM_REVIEW_RUN);
+  const canWriteMemory = canSelectedRepo(PERM_MEMORY_WRITE);
+  const canClearMemory = canSelectedRepo(PERM_MEMORY_CLEAR);
 
   const loadMemories = useCallback(async () => {
     if (!selectedRepoId) return;
@@ -146,6 +160,7 @@ export function Intelligence() {
     setLoadingCrossFile(true);
     try {
       const res = await intelligenceService.runCrossFileReview({
+        repository_id: selectedRepo.id,
         owner,
         repo_name: repoName,
         branch: branch.trim() || "main",
@@ -343,6 +358,7 @@ export function Intelligence() {
               <Layers className="h-3.5 w-3.5" />
               {loadingArch ? "Analyzing..." : "Architecture"}
             </button>
+            {canRunCrossFile && (
             <button
               type="button"
               onClick={handleRunCrossFile}
@@ -352,6 +368,7 @@ export function Intelligence() {
               <GitFork className="h-3.5 w-3.5" />
               {loadingCrossFile ? "Scanning..." : "Cross-File"}
             </button>
+            )}
           </div>
         </div>
       </Card>
@@ -490,30 +507,42 @@ export function Intelligence() {
               <option value="dismissed">dismissed</option>
               <option value="accepted">accepted</option>
             </select>
-            <button
-              type="button"
-              onClick={handleToggleMemory}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                memoryEnabled
-                  ? "bg-emerald-600 text-white hover:bg-emerald-500"
-                  : "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200"
-              }`}
-            >
-              <Brain className="h-3.5 w-3.5" />
-              {memoryEnabled ? "Memory Enabled" : "Memory Disabled"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmClearOpen(true)}
-              disabled={memoryTotal === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-400 dark:hover:bg-rose-950/30"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear Memory
-            </button>
+            {canWriteMemory && (
+              <button
+                type="button"
+                onClick={handleToggleMemory}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  memoryEnabled
+                    ? "bg-emerald-600 text-white hover:bg-emerald-500"
+                    : "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200"
+                }`}
+              >
+                <Brain className="h-3.5 w-3.5" />
+                {memoryEnabled ? "Memory Enabled" : "Memory Disabled"}
+              </button>
+            )}
+            {canClearMemory && (
+              <button
+                type="button"
+                onClick={() => setConfirmClearOpen(true)}
+                disabled={memoryTotal === 0}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-400 dark:hover:bg-rose-950/30"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear Memory
+              </button>
+            )}
           </div>
         }
       >
+        {!canWriteMemory && (
+          <div className="mb-3">
+            <ReadOnlyViewerBanner
+              role={selectedRepoRole}
+              message="Read-only intelligence view: only Developers and Owners can modify memory items or run scans."
+            />
+          </div>
+        )}
         {loadingMemory ? (
           <LoadingState message="Loading review memory..." />
         ) : memories.length === 0 ? (
@@ -549,6 +578,7 @@ export function Intelligence() {
                     </p>
                   </div>
 
+                  {canWriteMemory && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -582,6 +612,7 @@ export function Intelligence() {
                       Delete
                     </button>
                   </div>
+                  )}
                 </div>
                 <p className="mt-2 text-xs text-slate-700 dark:text-slate-300">
                   {item.description}

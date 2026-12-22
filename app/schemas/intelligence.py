@@ -12,6 +12,7 @@ from app.services.rag_service import RetrievedCodeChunk
 
 
 class RepositoryContextRequest(BaseModel):
+    repository_id: int | None = None
     owner: str | None = Field(default=None, min_length=1, max_length=255)
     repo_name: str | None = Field(default=None, min_length=1, max_length=255)
     branch: str = Field(default="main", min_length=1, max_length=255)
@@ -73,6 +74,7 @@ class SemanticSearchResponse(BaseModel):
 
 
 class CrossFileReviewRequest(BaseModel):
+    repository_id: int | None = None
     owner: str | None = Field(default=None, min_length=1, max_length=255)
     repo_name: str | None = Field(default=None, min_length=1, max_length=255)
     branch: str = Field(default="main", min_length=1, max_length=255)

@@ -119,6 +119,7 @@ class SourceFile(BaseModel):
 
 class AgentReviewRequest(BaseModel):
 
+    repository_id: int | None = None
     files: list[SourceFile] = Field(
         min_length=1,
         max_length=25,

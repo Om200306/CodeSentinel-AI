@@ -1,10 +1,13 @@
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from app.config import settings
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"gh[pousr]_[A-Za-z0-9_]{12,}"), "[REDACTED_GITHUB_TOKEN]"),
@@ -28,11 +31,27 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"""(?i)\b(API_KEY|LLM_API_KEY|EMBEDDING_API_KEY|SECRET_KEY|JWT_SECRET_KEY|PASSWORD|AUTH_TOKEN|DATABASE_URL|GITHUB_TOKEN|GITHUB_OAUTH_CLIENT_SECRET|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*(['"]?)[^\s'"]{4,}\2"""
+            r"""(?i)\b(API_KEY|LLM_API_KEY|EMBEDDING_API_KEY|SECRET_KEY|JWT_SECRET_KEY|PASSWORD|AUTH_TOKEN|DATABASE_URL|GITHUB_TOKEN|GITHUB_OAUTH_CLIENT_SECRET|GITHUB_WEBHOOK_SECRET|GITHUB_APP_PRIVATE_KEY|GITHUB_TOKEN_ENCRYPTION_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*(['"]?)[^\s'"]{4,}\2"""
         ),
         r"\1=[REDACTED]",
     ),
 )
+
+
+def resolve_client_ip(request: Request) -> str:
+    """Resolve caller IP safely, honoring proxy headers only when explicitly trusted."""
+    if settings.TRUST_PROXY_HEADERS:
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded[:64]
+    return (request.client.host if request.client else "unknown")[:64]
+
+
+def _extract_origin(value: str) -> str:
+    parsed = urlparse(value.strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return ""
 
 
 def redact_secrets(text: str) -> str:
@@ -125,5 +144,68 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
                     status_code=413,
                     content={"detail": "Request payload exceeds maximum allowed size."},
                 )
+
+        return await call_next(request)
+
+
+ACCESS_COOKIE_NAME = "codesentinel_access_token"
+REFRESH_COOKIE_NAME = "codesentinel_refresh_token"
+
+
+class CsrfOriginMiddleware(BaseHTTPMiddleware):
+    """Validate Origin/Referer on cookie-authenticated unsafe HTTP requests."""
+
+    _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+    _COOKIE_NAMES = (ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME)
+
+    @staticmethod
+    def _allowed_origins(request: Request) -> set[str]:
+        origins: set[str] = set()
+        for entry in settings.cors_origins_list:
+            extracted = _extract_origin(entry)
+            if extracted:
+                origins.add(extracted)
+        for entry in settings.allowed_redirect_origins:
+            extracted = _extract_origin(entry)
+            if extracted:
+                origins.add(extracted)
+        base_origin = _extract_origin(str(request.base_url))
+        if base_origin:
+            origins.add(base_origin)
+        return origins
+
+    async def dispatch(self, request: Request, call_next: Any):
+        if (
+            not settings.CSRF_PROTECTION_ENABLED
+            or request.method not in self._UNSAFE_METHODS
+            or request.url.path.startswith(("/webhooks", "/api/v1/webhooks"))
+        ):
+            return await call_next(request)
+
+        auth_header = (request.headers.get("authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            return await call_next(request)
+
+        has_auth_cookie = any(bool(request.cookies.get(name)) for name in self._COOKIE_NAMES)
+        if not has_auth_cookie:
+            return await call_next(request)
+
+        origin_header = (request.headers.get("origin") or "").strip()
+        referer_header = (request.headers.get("referer") or "").strip()
+        request_origin = _extract_origin(origin_header) or _extract_origin(referer_header)
+
+        if not request_origin:
+            if settings.is_production:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "CSRF verification failed: Origin or Referer required."},
+                )
+            return await call_next(request)
+
+        if request_origin not in self._allowed_origins(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "CSRF verification failed: untrusted request origin."},
+            )
 
         return await call_next(request)

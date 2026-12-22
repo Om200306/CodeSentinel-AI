@@ -799,3 +799,274 @@ test("ErrorBoundary, Login, and ProtectedRoute render safely", async () => {
   );
   assert.match(loginHtml, /Checking authentication status|Continue with GitHub/);
 });
+
+
+test("Multi-tenant organization, repository RBAC, and invitation API services call expected endpoints", async () => {
+  const { apiClient } = await vite.ssrLoadModule("/src/api/axios.ts");
+  const { organizationService } = await vite.ssrLoadModule("/src/api/organizationService.ts");
+  const { repositoryService } = await vite.ssrLoadModule("/src/api/repositoryService.ts");
+  const { invitationService } = await vite.ssrLoadModule("/src/api/invitationService.ts");
+  const { historyService } = await vite.ssrLoadModule("/src/api/historyService.ts");
+  const { jobService } = await vite.ssrLoadModule("/src/api/jobService.ts");
+
+  const calls = [];
+  const originalAdapter = apiClient.defaults.adapter;
+  apiClient.defaults.adapter = async (config) => {
+    calls.push({
+      method: config.method?.toUpperCase(),
+      url: config.url,
+      params: config.params,
+      data: config.data ? JSON.parse(config.data) : undefined,
+    });
+    return {
+      data: { items: [], total: 0, limit: 20, offset: 0 },
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      config,
+    };
+  };
+
+  try {
+    await organizationService.listMyOrganizations();
+    await organizationService.getMyPermissions();
+    await organizationService.adminCreateOrganization({ name: "Acme", slug: "acme" });
+    await organizationService.getGitHubSetupUrl(4);
+    await organizationService.linkGitHubInstallation(4, 9988, "state-1");
+    await repositoryService.listAccessible({ organization_id: 4 });
+    await repositoryService.updateSettings(10, { allow_developer_pr_publish: true });
+    await repositoryService.transferOwnership(10, {
+      new_owner_user_id: 22,
+      previous_owner_new_role: "developer",
+    });
+    await repositoryService.createInvitation(10, { role: "developer", github_username: "alice" });
+    await invitationService.listPending();
+    await invitationService.previewByToken("tok-abc");
+    await invitationService.acceptByToken("tok-abc");
+    await historyService.getDashboardSummary(4);
+    await jobService.listJobs({ organization_id: 4 });
+
+    assert.equal(calls[0].url, "/me/organizations");
+    assert.equal(calls[1].url, "/me/permissions");
+    assert.deepEqual(calls[2], {
+      method: "POST",
+      url: "/admin/organizations",
+      params: undefined,
+      data: { name: "Acme", slug: "acme" },
+    });
+    assert.equal(calls[3].url, "/organizations/4/github/installations/setup-url");
+    assert.equal(calls[4].url, "/organizations/4/github/installations");
+    assert.deepEqual(calls[5].params, { limit: 50, offset: 0, organization_id: 4 });
+    assert.deepEqual(calls[6], {
+      method: "PATCH",
+      url: "/repositories/10/settings",
+      params: undefined,
+      data: { allow_developer_pr_publish: true },
+    });
+    assert.equal(calls[7].url, "/repositories/10/transfer-ownership");
+    assert.equal(calls[8].url, "/repositories/10/members/invitations");
+    assert.equal(calls[9].url, "/invitations/pending");
+    assert.equal(calls[10].url, "/invitations/tok-abc");
+    assert.equal(calls[11].url, "/invitations/tok-abc/accept");
+    assert.deepEqual(calls[12].params, { organization_id: 4 });
+    assert.deepEqual(calls[13].params, { limit: 20, offset: 0, organization_id: 4 });
+  } finally {
+    apiClient.defaults.adapter = originalAdapter;
+  }
+});
+
+test("Phase 11 organization, repository workspace, and invitation views render safely", async () => {
+  const { MemoryRouter, Route, Routes } = await vite.ssrLoadModule("react-router-dom");
+  const { AuthProvider } = await vite.ssrLoadModule("/src/context/AuthContext.tsx");
+  const { ThemeProvider } = await vite.ssrLoadModule("/src/context/ThemeContext.tsx");
+  const { ToastProvider } = await vite.ssrLoadModule("/src/context/ToastContext.tsx");
+  const { TenantProvider } = await vite.ssrLoadModule("/src/context/TenantContext.tsx");
+  const { Sidebar } = await vite.ssrLoadModule("/src/components/layout/Sidebar.tsx");
+  const { Organizations } = await vite.ssrLoadModule("/src/pages/Organizations.tsx");
+  const { RepositoryDetails } = await vite.ssrLoadModule("/src/pages/RepositoryDetails.tsx");
+  const { Invitations } = await vite.ssrLoadModule("/src/pages/Invitations.tsx");
+
+  const wrap = (initialPath, element) =>
+    renderToStaticMarkup(
+      React.createElement(
+        ThemeProvider,
+        null,
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(
+            MemoryRouter,
+            { initialEntries: [initialPath] },
+            React.createElement(
+              AuthProvider,
+              null,
+              React.createElement(
+                TenantProvider,
+                null,
+                element,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+  const sidebarHtml = wrap("/organizations", React.createElement(Sidebar, { mobileOpen: false, onClose: () => {} }));
+  assert.match(sidebarHtml, /Organizations/);
+  assert.match(sidebarHtml, /Invitations/);
+
+  const orgsHtml = wrap("/organizations", React.createElement(Organizations));
+  assert.match(orgsHtml, /Organizations &amp; Workspaces/);
+
+  const repoHtml = wrap(
+    "/repositories/7",
+    React.createElement(
+      Routes,
+      null,
+      React.createElement(Route, { path: "/repositories/:repoId", element: React.createElement(RepositoryDetails) }),
+    ),
+  );
+  assert.match(repoHtml, /Loading repository workspace/);
+
+  const invHtml = wrap("/invitations", React.createElement(Invitations));
+  assert.match(invHtml, /Repository Invitations/);
+});
+
+
+test("Phase 12 RBAC guards, permission hook, and read-only banners render safely", async () => {
+  const { MemoryRouter } = await vite.ssrLoadModule("react-router-dom");
+  const { AuthProvider } = await vite.ssrLoadModule("/src/context/AuthContext.tsx");
+  const { TenantProvider } = await vite.ssrLoadModule("/src/context/TenantContext.tsx");
+  const { ThemeProvider } = await vite.ssrLoadModule("/src/context/ThemeContext.tsx");
+  const { ToastProvider } = await vite.ssrLoadModule("/src/context/ToastContext.tsx");
+  const { ProtectedRoute } = await vite.ssrLoadModule("/src/components/auth/ProtectedRoute.tsx");
+  const { RequirePermission, ReadOnlyViewerBanner } = await vite.ssrLoadModule(
+    "/src/components/auth/RequirePermission.tsx",
+  );
+  const { PERM_PR_PUBLISH, PERM_REVIEW_RUN, PERM_MEMORY_CLEAR, useRepoPermissions } =
+    await vite.ssrLoadModule("/src/hooks/usePermission.ts");
+  const { PublishReviewPanel } = await vite.ssrLoadModule(
+    "/src/components/reviews/PublishReviewPanel.tsx",
+  );
+
+  assert.equal(PERM_PR_PUBLISH, "pr:publish");
+  assert.equal(PERM_REVIEW_RUN, "review:run");
+  assert.equal(PERM_MEMORY_CLEAR, "memory:clear");
+
+  function HookProbe() {
+    const perms = useRepoPermissions(123);
+    return React.createElement(
+      "div",
+      null,
+      `canPublish:${String(perms.can(PERM_PR_PUBLISH))}`,
+    );
+  }
+
+  // Inside AuthProvider + TenantProvider with no logged-in user yet, writes fail-closed
+  const probeHtml = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/"] },
+      React.createElement(
+        AuthProvider,
+        null,
+        React.createElement(
+          TenantProvider,
+          null,
+          React.createElement(HookProbe),
+          React.createElement(
+            RequirePermission,
+            {
+              repoId: 123,
+              permission: PERM_PR_PUBLISH,
+              fallback: React.createElement(ReadOnlyViewerBanner, { role: "viewer" }),
+            },
+            React.createElement("button", null, "Secret Publish"),
+          ),
+        ),
+      ),
+    ),
+  );
+  assert.match(probeHtml, /canPublish:false/);
+  assert.doesNotMatch(probeHtml, /Secret Publish/);
+  assert.match(probeHtml, /Read-only access/);
+
+  // PublishReviewPanel inside AuthProvider with unauthenticated/viewer context hides publish controls cleanly
+  const gatedPublishHtml = renderToStaticMarkup(
+    React.createElement(
+      ThemeProvider,
+      null,
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          { initialEntries: ["/reviews/10"] },
+          React.createElement(
+            AuthProvider,
+            null,
+            React.createElement(
+              TenantProvider,
+              null,
+              React.createElement(PublishReviewPanel, {
+                review: {
+                  id: 10,
+                  pull_request_id: 2,
+                  repository_id: 99,
+                  review_type: "pull_request",
+                  branch: "feat/x",
+                  head_sha: "abc1234def",
+                  status: "completed",
+                  overall_risk: "medium",
+                  summary: "Summary text",
+                  github_review_id: null,
+                  github_review_url: null,
+                  published_at: null,
+                  created_at: "2026-12-10T00:00:00Z",
+                  pull_request: {
+                    id: 2,
+                    repository_id: 99,
+                    number: 42,
+                    title: "Fix issue",
+                    state: "open",
+                    base_branch: "main",
+                    head_branch: "feat/x",
+                    head_sha: "abc1234def",
+                    html_url: "https://github.com/octocat/demo/pull/42",
+                    created_at: "2026-12-10T00:00:00Z",
+                  },
+                  static_findings: [],
+                  ai_findings: [],
+                  review_comments: [],
+                  test_executions: [],
+                  report: {},
+                },
+                onPublished: () => {},
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  assert.match(gatedPublishHtml, /GitHub PR Review Publishing/);
+  assert.match(gatedPublishHtml, /restricted to the Repository Owner/);
+
+  // ProtectedRoute with requireSuperAdmin renders safely
+  const adminGuardHtml = renderToStaticMarkup(
+    React.createElement(
+      MemoryRouter,
+      { initialEntries: ["/organizations"] },
+      React.createElement(
+        AuthProvider,
+        null,
+        React.createElement(
+          ProtectedRoute,
+          { requireSuperAdmin: true },
+          React.createElement("div", null, "Admin Only"),
+        ),
+      ),
+    ),
+  );
+  assert.match(adminGuardHtml, /Verifying your session/);
+});

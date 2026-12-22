@@ -28,6 +28,7 @@ from app.schemas.agent_tools import (
     validate_safe_repo_path,
 )
 from app.schemas.repository_context import RepositoryContext
+from app.services.authorization_service import authorization_service
 from app.services.rag_service import RAGService, rag_service
 from app.services.repository_context_service import repository_context_service
 
@@ -43,6 +44,7 @@ class RepositoryToolToolkit:
         previous_findings: list[dict[str, Any]] | None = None,
         db: Session | None = None,
         rag: RAGService | None = None,
+        organization_id: int | None = None,
         repository_id: int | None = None,
         user_id: int | None = None,
         max_tool_calls: int = 20,
@@ -53,6 +55,7 @@ class RepositoryToolToolkit:
     ) -> None:
         self.ctx = ctx
         self.repository_name = ctx.repository
+        self.organization_id = organization_id
         self.repository_id = repository_id
         self.user_id = user_id
         self.commit_sha = ctx.commit_sha
@@ -443,6 +446,7 @@ class RepositoryToolToolkit:
                 top_k=params.top_k,
                 db=self.db,
                 repository_id=self.repository_id,
+                organization_id=self.organization_id,
             )
         else:
             hits = self.rag.search(
@@ -452,6 +456,7 @@ class RepositoryToolToolkit:
                 top_k=params.top_k,
                 db=self.db,
                 repository_id=self.repository_id,
+                organization_id=self.organization_id,
             )
         return [h.model_dump() for h in hits]
 
@@ -485,8 +490,15 @@ class RepositoryToolToolkit:
         )
         if self.repository_id is not None:
             stmt = stmt.where(Repository.id == self.repository_id)
+        if self.organization_id is not None:
+            stmt = stmt.where(Repository.organization_id == self.organization_id)
         if self.user_id is not None:
-            stmt = stmt.where(Repository.user_id == self.user_id)
+            stmt = stmt.where(
+                authorization_service.accessible_repository_filter(
+                    user_id=self.user_id,
+                    organization_id=self.organization_id,
+                )
+            )
         if params.file_path:
             stmt = stmt.where(Finding.file_path == params.file_path)
         stmt = stmt.order_by(Finding.id.desc()).limit(params.limit)
