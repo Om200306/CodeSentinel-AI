@@ -4,12 +4,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from redis.exceptions import RedisError
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import BackgroundJob
+from app.models import BackgroundJob, Repository
+from app.services.authorization_service import PERM_JOB_READ, authorization_service
+from app.services.organization_service import organization_service
 from app.services.redis_service import get_redis_client
 
 logger = logging.getLogger(__name__)
@@ -56,8 +58,14 @@ class JobService:
         repo_name: str,
         branch: str | None = None,
         pull_number: int | None = None,
+        repository_id: int | None = None,
     ) -> str:
         """Build a deterministic deduplication key for active review jobs."""
+        if repository_id is not None:
+            if pull_number is not None:
+                return f"{task_type}:repo:{repository_id}:pr:{pull_number}"
+            branch_name = (branch or "main").strip()
+            return f"{task_type}:repo:{repository_id}:branch:{branch_name}"
         repo_slug = f"{owner.strip().lower()}/{repo_name.strip().lower()}"
         if pull_number is not None:
             return f"{task_type}:{user_id}:{repo_slug}:pr:{pull_number}"
@@ -86,6 +94,7 @@ class JobService:
         user_id: int,
         payload: dict[str, Any],
         dedup_key: str | None = None,
+        organization_id: int | None = None,
         repository_id: int | None = None,
         pull_request_id: int | None = None,
         initial_stage: str = "Initializing review",
@@ -100,6 +109,7 @@ class JobService:
             task_id=task_id,
             task_type=task_type,
             user_id=user_id,
+            organization_id=organization_id,
             repository_id=repository_id,
             pull_request_id=pull_request_id,
             dedup_key=dedup_key,
@@ -303,10 +313,20 @@ class JobService:
         task_id: str,
         user_id: int,
     ) -> BackgroundJob:
-        """Retrieve a job by Celery task_id after checking user ownership."""
+        """Retrieve a job by Celery task_id after checking repository RBAC or legacy ownership."""
         job = self._get_by_task_id(db, task_id)
         if job is None:
             raise LookupError("Background job not found.")
+        if job.repository_id is not None:
+            repo = db.get(Repository, job.repository_id)
+            if repo is not None and repo.organization_id is not None:
+                authorization_service.check_repo_permission(
+                    db,
+                    user_id=user_id,
+                    repository_id=repo.id,
+                    permission=PERM_JOB_READ,
+                )
+                return job
         if job.user_id != user_id:
             raise PermissionError("Not authorized to access this background job.")
         return job
@@ -316,13 +336,58 @@ class JobService:
         db: Session,
         user_id: int,
         *,
+        organization_id: int | None = None,
+        repository_id: int | None = None,
         status: str | None = None,
         task_type: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[BackgroundJob], int]:
-        """List paginated background jobs owned by user_id with optional filters."""
-        filters = [BackgroundJob.user_id == user_id]
+        """List paginated background jobs visible to user_id with optional org/repo filters."""
+        if organization_id is not None:
+            organization_service.get_active_org_and_membership(
+                db, org_id=organization_id, user_id=user_id
+            )
+        if repository_id is not None:
+            repo = db.get(Repository, repository_id)
+            if repo is None:
+                raise LookupError("Repository not found.")
+            if repo.organization_id is not None:
+                if organization_id is not None and repo.organization_id != organization_id:
+                    raise LookupError("Repository not found in this organization.")
+                authorization_service.check_repo_permission(
+                    db,
+                    user_id=user_id,
+                    repository_id=repo.id,
+                    permission=PERM_JOB_READ,
+                )
+            else:
+                if repo.user_id != user_id:
+                    raise PermissionError("Not authorized to access this repository.")
+            filters = [BackgroundJob.repository_id == repository_id]
+        else:
+            accessible_repo_subq = select(Repository.id).where(
+                authorization_service.accessible_repository_filter(
+                    user_id=user_id,
+                    organization_id=organization_id,
+                )
+            )
+            if organization_id is not None:
+                filters = [
+                    BackgroundJob.organization_id == organization_id,
+                    BackgroundJob.repository_id.in_(accessible_repo_subq),
+                ]
+            else:
+                filters = [
+                    or_(
+                        BackgroundJob.repository_id.in_(accessible_repo_subq),
+                        and_(
+                            BackgroundJob.repository_id.is_(None),
+                            BackgroundJob.organization_id.is_(None),
+                            BackgroundJob.user_id == user_id,
+                        ),
+                    )
+                ]
 
         if status is not None:
             normalized_status = status.strip().upper()

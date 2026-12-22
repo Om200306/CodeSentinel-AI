@@ -5,14 +5,14 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.agents.graph import build_multi_agent_review_graph, build_review_graph
-from app.api.dependencies import require_developer
+from app.api.dependencies import authorize_repository_target, get_current_user
 from app.database.session import get_db
-from app.models import Repository, User
+from app.models import User
 from app.schemas.agent import AgentReviewRequest
 from app.schemas.analysis import CodeAnalysisRequest
 from app.schemas.intelligence import MultiAgentReviewRequest
+from app.services.authorization_service import PERM_REVIEW_RUN
 from app.services.code_analysis_service import code_analyzer
-from app.services.repository_service import repository_service
 
 logger = logging.getLogger(__name__)
 
@@ -22,12 +22,34 @@ router = APIRouter(
 )
 
 
+def _require_ad_hoc_review_permission(current_user: User) -> None:
+    if current_user.role not in ("admin", "developer"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions for this operation.",
+        )
+
+
 @router.post("/analyze")
 def code_analyze(
     request: CodeAnalysisRequest,
-    _current_user: Annotated[User, Depends(require_developer)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Run static code analysis on a single source file."""
+    if request.repository_id is not None:
+        authorize_repository_target(
+            db,
+            current_user=current_user,
+            repository_id=request.repository_id,
+            permission=PERM_REVIEW_RUN,
+            require_active_repo=True,
+            require_found=True,
+            legacy_missing_as_permission_error=True,
+        )
+    else:
+        _require_ad_hoc_review_permission(current_user)
+
     try:
         result = code_analyzer.analyze_code(
             code=request.code,
@@ -50,8 +72,22 @@ def code_analyze(
 @router.post("/agent")
 def run_code_review(
     request: AgentReviewRequest,
-    _current_user: Annotated[User, Depends(require_developer)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
+    if request.repository_id is not None:
+        authorize_repository_target(
+            db,
+            current_user=current_user,
+            repository_id=request.repository_id,
+            permission=PERM_REVIEW_RUN,
+            require_active_repo=True,
+            require_found=True,
+            legacy_missing_as_permission_error=True,
+        )
+    else:
+        _require_ad_hoc_review_permission(current_user)
+
     try:
         graph = build_review_graph()
 
@@ -85,29 +121,44 @@ def run_code_review(
 def run_multi_agent_code_review(
     request: MultiAgentReviewRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
 ):
-    """Execute the Phase 13 multi-agent LangGraph code review workflow."""
+    """Execute the multi-agent LangGraph code review workflow under repository RBAC."""
     repo_name = request.repository
-    if request.repository_id is not None:
-        owned_repo = repository_service.get_repository_by_id(
-            db=db,
-            repository_id=request.repository_id,
-            user_id=current_user.id,
+    organization_id: int | None = None
+    repository_id = request.repository_id
+
+    if repository_id is not None:
+        repo, _ = authorize_repository_target(
+            db,
+            current_user=current_user,
+            repository_id=repository_id,
+            permission=PERM_REVIEW_RUN,
+            require_active_repo=True,
+            require_found=True,
+            legacy_missing_as_permission_error=True,
         )
-        if owned_repo is None:
-            exists = db.get(Repository, request.repository_id) is not None
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN
-                if exists
-                else status.HTTP_404_NOT_FOUND,
-                detail=(
-                    "Not authorized to access this repository."
-                    if exists
-                    else f"Repository {request.repository_id} not found."
-                ),
-            )
-        repo_name = owned_repo.full_name
+        if repo is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+        repo_name = repo.full_name
+        organization_id = repo.organization_id
+    elif request.repository and request.repository != "local/repository":
+        repo, _ = authorize_repository_target(
+            db,
+            current_user=current_user,
+            full_name=request.repository,
+            permission=PERM_REVIEW_RUN,
+            require_active_repo=True,
+            legacy_missing_as_permission_error=True,
+        )
+        if repo is not None:
+            repo_name = repo.full_name
+            organization_id = repo.organization_id
+            repository_id = repo.id
+        else:
+            _require_ad_hoc_review_permission(current_user)
+    else:
+        _require_ad_hoc_review_permission(current_user)
 
     try:
         graph = build_multi_agent_review_graph()
@@ -117,7 +168,8 @@ def run_multi_agent_code_review(
             "repository": repo_name,
             "branch": request.branch,
             "commit_sha": request.commit_sha,
-            "repository_id": request.repository_id,
+            "organization_id": organization_id,
+            "repository_id": repository_id,
             "enable_multi_agent": True,
             "use_llm": request.use_llm,
             "static_findings": [],

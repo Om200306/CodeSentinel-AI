@@ -17,6 +17,8 @@ import { LoadingState } from "@/components/common/LoadingState";
 import { Pagination } from "@/components/common/Pagination";
 import { ActiveJobBanner } from "@/components/pull-requests/ActiveJobBanner";
 import { RepoReviewModal } from "@/components/repositories/RepoReviewModal";
+import { useOptionalTenant } from "@/context/TenantContext";
+import { PERM_REVIEW_RUN, useRepoPermissions } from "@/hooks/usePermission";
 import { useToast } from "@/context/ToastContext";
 import type { RepositoryHistoryItem } from "@/types/api";
 import { formatDateTime, splitFullName } from "@/utils/formatters";
@@ -25,6 +27,9 @@ const PAGE_SIZE = 10;
 
 export function Repositories() {
   const navigate = useNavigate();
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
+  const { isOrgAdmin } = useRepoPermissions(null);
   const { showToast } = useToast();
 
   const [repos, setRepos] = useState<RepositoryHistoryItem[]>([]);
@@ -48,7 +53,11 @@ export function Repositories() {
     setLoading(true);
     setError(null);
     try {
-      const res = await repositoryService.listRegistered(PAGE_SIZE, offset);
+      const res = await repositoryService.listRegistered(
+        PAGE_SIZE,
+        offset,
+        activeOrgId ?? undefined,
+      );
       setRepos(res.items);
       setTotal(res.total);
     } catch (err) {
@@ -56,7 +65,7 @@ export function Repositories() {
     } finally {
       setLoading(false);
     }
-  }, [offset]);
+  }, [activeOrgId, offset]);
 
   useEffect(() => {
     void loadRepositories();
@@ -124,6 +133,7 @@ export function Repositories() {
     setSubmittingJob(true);
     try {
       const res = await jobService.submitRepositoryReview({
+        ...(reviewTarget ? { repository_id: reviewTarget.id } : {}),
         owner,
         repo_name: repoName,
         branch,
@@ -151,6 +161,7 @@ export function Repositories() {
     <div className="space-y-6">
       {activeJobId && <ActiveJobBanner jobId={activeJobId} />}
 
+      {activeOrgId === null ? (
       <Card
         title="Register GitHub Repository"
         subtitle="Resolves authentic repository metadata from GitHub API"
@@ -183,6 +194,19 @@ export function Repositories() {
           </button>
         </form>
       </Card>
+      ) : isOrgAdmin ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+          <span>
+            Connect new repositories to <strong>{tenant?.activeOrg?.name}</strong> using GitHub App installations.
+          </span>
+          <Link
+            to="/organizations"
+            className="font-semibold text-sky-600 hover:underline dark:text-sky-400"
+          >
+            Go to Organization Console →
+          </Link>
+        </div>
+      ) : null}
 
       <Card
         title="Registered Repositories"
@@ -220,6 +244,7 @@ export function Repositories() {
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th className="py-2.5 pr-4 font-medium">Repository</th>
+                    <th className="py-2.5 pr-4 font-medium">Role</th>
                     <th className="py-2.5 pr-4 font-medium">Reviewed PRs</th>
                     <th className="py-2.5 pr-4 font-medium">Registered</th>
                     <th className="py-2.5 text-right font-medium">Actions</th>
@@ -245,6 +270,11 @@ export function Repositories() {
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       </td>
+                      <td className="py-3 pr-4">
+                        <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold uppercase text-sky-700 dark:text-sky-300">
+                          {tenant?.getRepoRole(repo.id) ?? "owner"}
+                        </span>
+                      </td>
                       <td className="py-3 pr-4 text-slate-700 dark:text-slate-300">
                         {repo.pull_request_count}
                       </td>
@@ -263,14 +293,25 @@ export function Repositories() {
                             <GitPullRequest className="h-3.5 w-3.5" />
                             Pull Requests
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setReviewTarget(repo)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                          {(tenant
+                            ? tenant.hasRepoPermission(repo.id, PERM_REVIEW_RUN) ||
+                              tenant.getRepoRole(repo.id) === null
+                            : true) && (
+                            <button
+                              type="button"
+                              onClick={() => setReviewTarget(repo)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                              Review Branch
+                            </button>
+                          )}
+                          <Link
+                            to={`/repositories/${repo.id}`}
+                            className="inline-flex items-center rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                           >
-                            <Play className="h-3.5 w-3.5" />
-                            Review Branch
-                          </button>
+                            Manage
+                          </Link>
                           <Link
                             to={`/history?repositoryId=${repo.id}`}
                             className="inline-flex items-center rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"

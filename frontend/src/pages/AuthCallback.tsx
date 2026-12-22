@@ -35,7 +35,15 @@ export function AuthCallback() {
         description: `Welcome back, @${authenticatedUser.username}.`,
         variant: "success",
       });
-      navigate("/", { replace: true });
+      let nextPath = "/";
+      if (typeof window !== "undefined") {
+        const stored = window.sessionStorage.getItem("codesentinel.post_login_redirect");
+        if (stored && stored.startsWith("/") && !stored.startsWith("//")) {
+          nextPath = stored;
+        }
+        window.sessionStorage.removeItem("codesentinel.post_login_redirect");
+      }
+      navigate(nextPath, { replace: true });
     };
 
     const code = searchParams.get("code");

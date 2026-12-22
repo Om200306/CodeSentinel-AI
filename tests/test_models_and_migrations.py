@@ -221,7 +221,7 @@ def test_alembic_migration_chain_has_single_head():
     heads = script.get_heads()
     assert len(heads) == 1
     revisions = [rev.revision for rev in script.walk_revisions()]
-    assert revisions[:7] == ["7a3c5e9b1d40", "6f2b9d1c8e30", "5e1a8c4b9d22", "4d9f2b8e6c10", "3c8e1a9d4f21", "2a9d4e7f1b03", "0fc8f7dd4fa0"]
+    assert revisions[:8] == ["8b4d6f1a2c50", "7a3c5e9b1d40", "6f2b9d1c8e30", "5e1a8c4b9d22", "4d9f2b8e6c10", "3c8e1a9d4f21", "2a9d4e7f1b03", "0fc8f7dd4fa0"]
 
 
 def test_postgres_tables_match_metadata_when_migrated():

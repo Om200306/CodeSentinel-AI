@@ -6,9 +6,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
+    authorize_repository_target,
     get_current_user,
     get_user_github_token,
-    require_developer,
+    resolve_repo_github_token,
 )
 from app.database.session import get_db
 from app.models import User
@@ -23,6 +24,13 @@ from app.schemas.pr_review import (
     PRReviewPublishResponse,
     PRReviewRequest,
 )
+from app.services.audit_service import audit_service
+from app.services.authorization_service import (
+    PERM_PR_PUBLISH,
+    PERM_PR_READ,
+    PERM_REPO_READ,
+    PERM_REVIEW_RUN,
+)
 from app.services.github_service import github_services, github_token_scope
 from app.services.pr_analysis_service import analysis_service
 from app.services.pr_review_service import fetch_pull_request as fetch_pr
@@ -34,6 +42,14 @@ router = APIRouter(
     prefix="/github",
     tags=["Github"],
 )
+
+
+def _require_legacy_developer(user: User) -> None:
+    if user.role not in ("admin", "developer"):
+        raise HTTPException(
+            status_code=403,
+            detail="Insufficient permissions for this operation.",
+        )
 
 
 @router.get("/connection")
@@ -60,12 +76,26 @@ def verify_connection(
 @router.post("/repository")
 def get_repos(
     request: RepositoryRequest,
-    _current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
-    """Get repository details scoped to the authenticated user's GitHub permissions."""
+    """Get repository details scoped to CodeSentinel RBAC and GitHub credentials."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_REPO_READ,
+    )
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="metadata",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             return github_services.get_repo_detail(
                 request.owner,
                 request.repo_name,
@@ -80,12 +110,26 @@ def get_repos(
 @router.post("/branches")
 def get_branches(
     request: RepositoryRequest,
-    _current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Get list of branches from a repository."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_REPO_READ,
+    )
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="contents",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             return github_services.get_branches_detail(
                 request.owner,
                 request.repo_name,
@@ -100,12 +144,26 @@ def get_branches(
 @router.post("/files")
 def get_files(
     request: SourceCodeResource,
-    _current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Get source code files from a branch."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_REPO_READ,
+    )
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="contents",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             files = github_services.get_source_file(
                 request.owner,
                 request.repo_name,
@@ -136,8 +194,21 @@ def list_github_pull_requests(
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """List GitHub pull requests for a repository with local review status."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_PR_READ,
+    )
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="pull_requests",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             pulls = github_services.list_pull_requests(
                 owner=request.owner,
                 repo_name=request.repo_name,
@@ -151,6 +222,7 @@ def list_github_pull_requests(
             db=db,
             user_id=current_user.id,
             github_repo_id=pulls[0]["github_repo_id"],
+            repository_id=repo.id if repo is not None else None,
         )
         return [
             GitHubPullRequestSummary(
@@ -169,12 +241,26 @@ def list_github_pull_requests(
 @router.post("/pull-request")
 def fetch_pull_request(
     request: PRReviewRequest,
-    _current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Fetch pull request metadata and changed files."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_PR_READ,
+    )
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="pull_requests",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             return fetch_pr(
                 owner=request.owner,
                 repo_name=request.repo_name,
@@ -196,12 +282,30 @@ def fetch_pull_request(
 def review_pull_request(
     request: PRReviewRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Analyze a pull request, persist review history, and return the saved review ID."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_REVIEW_RUN,
+        require_active_repo=True,
+        legacy_missing_as_permission_error=True,
+    )
+    if repo is None or repo.organization_id is None:
+        _require_legacy_developer(current_user)
+
+    scoped_token = resolve_repo_github_token(
+        db,
+        repo=repo,
+        fallback_gh_token=gh_token,
+        required_capability="pull_requests",
+        required_level="read",
+    )
     try:
-        with github_token_scope(gh_token):
+        with github_token_scope(scoped_token):
             pr_data = fetch_pr(
                 owner=request.owner,
                 repo_name=request.repo_name,
@@ -210,12 +314,15 @@ def review_pull_request(
 
             result = analysis_service.analyze_pull_request(pr_data)
 
-            repository = repository_service.register_repository(
-                db=db,
-                owner=request.owner,
-                repo_name=request.repo_name,
-                user=current_user,
-            )
+            if repo is not None and repo.organization_id is not None:
+                repository = repo
+            else:
+                repository = repository_service.register_repository(
+                    db=db,
+                    owner=request.owner,
+                    repo_name=request.repo_name,
+                    user=current_user,
+                )
 
         saved = review_history_service.save_review(
             db=db,
@@ -267,19 +374,40 @@ def review_pull_request(
 def publish_pull_request_review(
     request: PRReviewApprovalRequest,
     db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_developer)],
+    current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Publish a human-approved review to GitHub and update review history."""
+    repo, _ = authorize_repository_target(
+        db,
+        current_user=current_user,
+        full_name=f"{request.owner}/{request.repo_name}",
+        permission=PERM_PR_PUBLISH,
+        require_active_repo=True,
+        legacy_missing_as_permission_error=True,
+    )
+    if repo is None or repo.organization_id is None:
+        _require_legacy_developer(current_user)
+
     try:
-        # Verify ownership of any referenced review record BEFORE calling GitHub.
+        # Verify authorization of any referenced review record BEFORE calling GitHub.
         if request.db_review_id is not None:
             try:
-                review_history_service.get_review_detail(
+                referenced_review = review_history_service.get_review_detail(
                     db=db,
                     review_id=request.db_review_id,
                     user_id=current_user.id,
                 )
+                if repo is not None:
+                    ref_repo_id = (
+                        referenced_review.pull_request.repository_id
+                        if referenced_review.pull_request is not None
+                        else referenced_review.repository_id
+                    )
+                    if ref_repo_id != repo.id:
+                        raise PermissionError(
+                            "Referenced review does not belong to the target repository."
+                        )
             except LookupError as exc:
                 raise HTTPException(
                     status_code=404,
@@ -291,13 +419,24 @@ def publish_pull_request_review(
                     detail=str(exc),
                 ) from exc
 
-        with github_token_scope(gh_token):
-            repository = repository_service.register_repository(
-                db=db,
-                owner=request.owner,
-                repo_name=request.repo_name,
-                user=current_user,
-            )
+        scoped_token = resolve_repo_github_token(
+            db,
+            repo=repo,
+            fallback_gh_token=gh_token,
+            required_capability="pull_requests",
+            required_level="write",
+        )
+
+        with github_token_scope(scoped_token):
+            if repo is not None and repo.organization_id is not None:
+                repository = repo
+            else:
+                repository = repository_service.register_repository(
+                    db=db,
+                    owner=request.owner,
+                    repo_name=request.repo_name,
+                    user=current_user,
+                )
 
             result = publish_review(
                 owner=request.owner,
@@ -333,6 +472,23 @@ def publish_pull_request_review(
                     status_code=404,
                     detail="Referenced review record not found.",
                 )
+
+        if repository.organization_id is not None:
+            audit_service.record_audit_event(
+                db,
+                actor_user_id=current_user.id,
+                organization_id=repository.organization_id,
+                repository_id=repository.id,
+                action="pr.review_published",
+                target_type="pull_request",
+                target_id=str(request.pull_number),
+                metadata={
+                    "github_review_id": result["review_id"],
+                    "event": request.event,
+                    "db_review_id": db_review_id,
+                },
+            )
+            db.commit()
 
         return {
             **result,

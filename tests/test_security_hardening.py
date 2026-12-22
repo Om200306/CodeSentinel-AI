@@ -2,11 +2,16 @@ import logging
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.agents import llm as llm_module
 from app.agents.nodes import ai_reviewer, specialized_agents, test_generator
 from app.api.dependencies import get_current_user
 from app.core.security import SecretRedactingFilter, redact_secrets
+from app.database.base import Base
+from app.database.session import get_db
 from app.main import app
 from app.services.analyzers.eslint_config import eslint_repo_context
 
@@ -152,6 +157,18 @@ def test_secret_redaction_in_logs_and_llm_previews(caplog):
 
 
 def test_sanitized_500_responses_hide_internal_details(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    def _override_db():
+        db = session_local()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
         id=1, username="dev", role="developer", is_active=True
     )

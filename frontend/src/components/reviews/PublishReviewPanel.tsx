@@ -6,7 +6,9 @@ import { SeverityBadge, StatusBadge } from "@/components/common/Badge";
 import { Card } from "@/components/common/Card";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { EmptyState } from "@/components/common/EmptyState";
+import { ReadOnlyViewerBanner } from "@/components/auth/RequirePermission";
 import { useToast } from "@/context/ToastContext";
+import { PERM_PR_PUBLISH, useRepoPermissions } from "@/hooks/usePermission";
 import type {
   PRReviewPublishResponse,
   ReviewDetailResponse,
@@ -36,6 +38,9 @@ export function PublishReviewPanel({
   onPublished,
 }: PublishReviewPanelProps) {
   const { showToast } = useToast();
+  const targetRepoId = review.repository_id ?? review.pull_request?.repository_id ?? null;
+  const { role: repoRole, can } = useRepoPermissions(targetRepoId);
+  const canPublish = can(PERM_PR_PUBLISH);
 
   const [eventType, setEventType] = useState<ReviewEvent>("COMMENT");
   const [body, setBody] = useState<string>(
@@ -70,6 +75,20 @@ export function PublishReviewPanel({
 
   if (!review.pull_request || !repoInfo) {
     return null;
+  }
+
+  if (!canPublish) {
+    return (
+      <Card
+        title="GitHub PR Review Publishing"
+        subtitle="Controlled by repository role and owner publishing policy"
+      >
+        <ReadOnlyViewerBanner
+          role={repoRole}
+          message="Publishing reviews to GitHub is restricted to the Repository Owner (or Developers when explicitly enabled by repository policy)."
+        />
+      </Card>
+    );
   }
 
   const toggleComment = (id: number) => {

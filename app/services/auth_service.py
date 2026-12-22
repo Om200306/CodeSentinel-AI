@@ -19,6 +19,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.security import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME  # noqa: F401
 from app.models import AuthSession, User
 from app.services.github_service import github_services
 from app.services.redis_service import get_redis_client
@@ -26,8 +27,6 @@ from app.services.repository_service import repository_service
 
 logger = logging.getLogger(__name__)
 
-ACCESS_COOKIE_NAME = "codesentinel_access_token"
-REFRESH_COOKIE_NAME = "codesentinel_refresh_token"
 _OAUTH_STATE_TTL_SECONDS = 600
 
 
@@ -206,6 +205,7 @@ class AuthService:
             github_user_id=identity["github_user_id"],
             username=identity["username"],
             email=identity.get("email"),
+            email_verified=identity.get("email_verified"),
             avatar_url=identity.get("avatar_url"),
             encrypted_github_token=encrypted_token,
             record_login=True,
@@ -230,6 +230,7 @@ class AuthService:
             "sub": str(user.id),
             "username": user.username,
             "role": user.role,
+            "platform_role": user.platform_role,
             "type": "access",
             "jti": jti or str(uuid4()),
             "iat": int(now.timestamp()),
@@ -426,6 +427,9 @@ class AuthService:
             client = get_redis_client()
             return bool(client.exists(f"codesentinel:revoked_jti:{jti}"))
         except (RedisError, RuntimeError):
+            if settings.effective_revocation_fail_closed:
+                logger.warning("Redis unavailable during JTI revocation check; failing closed.")
+                return True
             return False
         finally:
             if client is not None:

@@ -11,8 +11,10 @@ class AuthenticatedUserResponse(BaseModel):
     github_user_id: int
     username: str
     email: str | None = None
+    email_verified: bool = False
     avatar_url: str | None = None
     role: Literal["admin", "developer", "viewer"]
+    platform_role: Literal["super_admin", "user"] = "user"
     is_active: bool
     has_github_token: bool = False
     last_login_at: datetime | None = None
@@ -53,8 +55,10 @@ class AdminUserItem(BaseModel):
     github_user_id: int
     username: str
     email: str | None = None
+    email_verified: bool = False
     avatar_url: str | None = None
     role: str
+    platform_role: Literal["super_admin", "user"] = "user"
     is_active: bool
     last_login_at: datetime | None = None
     created_at: datetime
@@ -69,6 +73,10 @@ class PaginatedUsersResponse(BaseModel):
 
 class UserRoleUpdateRequest(BaseModel):
     role: Literal["admin", "developer", "viewer"]
+
+
+class PlatformRoleUpdateRequest(BaseModel):
+    platform_role: Literal["super_admin", "user"]
 
 
 class UserStatusUpdateRequest(BaseModel):

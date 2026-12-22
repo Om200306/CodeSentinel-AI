@@ -29,6 +29,7 @@ export const intelligenceService = {
   },
 
   async runCrossFileReview(payload: {
+    repository_id?: number;
     owner: string;
     repo_name: string;
     branch?: string;

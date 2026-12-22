@@ -32,6 +32,9 @@ export function Login() {
     setError(null);
     clearSessionExpired();
     try {
+      if (typeof window !== "undefined" && destination && destination !== "/") {
+        window.sessionStorage.setItem("codesentinel.post_login_redirect", destination);
+      }
       await startGitHubLogin();
     } catch (err) {
       setError(getApiErrorMessage(err));

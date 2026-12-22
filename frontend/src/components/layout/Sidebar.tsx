@@ -1,8 +1,11 @@
 import { NavLink } from "react-router-dom";
+import { useOptionalTenant } from "@/context/TenantContext";
 import {
   Activity,
   Brain,
+  Building2,
   FolderGit2,
+  Mail,
   GitPullRequest,
   History,
   LayoutDashboard,
@@ -13,7 +16,9 @@ import {
 
 const NAV_ITEMS = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/organizations", label: "Organizations", icon: Building2 },
   { to: "/repositories", label: "Repositories", icon: FolderGit2 },
+  { to: "/invitations", label: "Invitations", icon: Mail },
   { to: "/pull-requests", label: "Pull Requests", icon: GitPullRequest },
   { to: "/jobs", label: "Background Jobs", icon: Activity },
   { to: "/intelligence", label: "Intelligence & Memory", icon: Brain },
@@ -27,6 +32,8 @@ interface SidebarProps {
 }
 
 export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
+  const tenant = useOptionalTenant();
+  const pendingInviteCount = tenant?.pendingInvitations.length ?? 0;
   const navContent = (
     <div className="flex h-full flex-col">
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
@@ -69,7 +76,12 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
             }
           >
             <Icon className="h-4 w-4 shrink-0" />
-            <span>{label}</span>
+            <span className="flex-1">{label}</span>
+            {to === "/invitations" && pendingInviteCount > 0 && (
+              <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                {pendingInviteCount}
+              </span>
+            )}
           </NavLink>
         ))}
       </nav>

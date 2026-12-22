@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -10,7 +11,7 @@ from app.api.dependencies import (
     require_developer,
 )
 from app.database.session import get_db
-from app.models import User
+from app.models import Repository, User
 from app.schemas.github import RepositoryRequest
 from app.schemas.history import (
     DashboardSummaryResponse,
@@ -88,14 +89,26 @@ def build_review_detail_response(review) -> ReviewDetailResponse:
 def get_dashboard_summary(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
+    organization_id: Annotated[int | None, Query()] = None,
 ):
     """Return aggregated dashboard metrics and recent reviews for the current user."""
     try:
         summary = review_history_service.get_dashboard_summary(
             db=db,
             user_id=current_user.id,
+            organization_id=organization_id,
         )
         return DashboardSummaryResponse(**summary)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -114,7 +127,20 @@ def register_repository(
     current_user: Annotated[User, Depends(require_developer)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
-    """Register or update a GitHub repository using authenticated GitHub API metadata."""
+    """Register or update a legacy GitHub repository using authenticated GitHub API metadata."""
+    norm_full_name = f"{request.owner}/{request.repo_name}".strip().lower()
+    org_repo = db.scalar(
+        select(Repository).where(
+            Repository.organization_id.is_not(None),
+            Repository.status != "disconnected",
+            func.lower(Repository.full_name) == norm_full_name,
+        )
+    )
+    if org_repo is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Repository is managed under an organization. Use organization repository connection endpoints.",
+        )
     try:
         with github_token_scope(gh_token):
             repo = repository_service.register_repository(
@@ -153,14 +179,16 @@ def register_repository(
 def list_repositories(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
+    organization_id: Annotated[int | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    """Return paginated repositories registered by the authenticated user."""
+    """Return paginated repositories accessible to the authenticated user."""
     try:
         items, total = review_history_service.list_repositories(
             db=db,
             user_id=current_user.id,
+            organization_id=organization_id,
             limit=limit,
             offset=offset,
         )
@@ -179,6 +207,16 @@ def list_repositories(
                 for item in items
             ],
         )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -238,6 +276,7 @@ def list_pull_requests(
 def list_all_reviews(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
+    organization_id: Annotated[int | None, Query()] = None,
     repository_id: Annotated[int | None, Query()] = None,
     pull_request_id: Annotated[int | None, Query()] = None,
     review_type: Annotated[str | None, Query()] = None,
@@ -245,11 +284,12 @@ def list_all_reviews(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    """Return paginated review history across owned repositories with optional filters."""
+    """Return paginated review history across accessible repositories with optional filters."""
     try:
         items, total = review_history_service.list_all_reviews(
             db=db,
             user_id=current_user.id,
+            organization_id=organization_id,
             repository_id=repository_id,
             pull_request_id=pull_request_id,
             review_type=review_type,

@@ -42,7 +42,9 @@ class PRAnalysisService:
         on_progress: Callable[[str], None] | None = None,
         *,
         enable_multi_agent: bool = False,
+        organization_id: int | None = None,
         repository_id: int | None = None,
+        user_id: int | None = None,
         db: Any = None,
         use_llm: bool = True,
         repository_full_name: str | None = None,
@@ -102,7 +104,9 @@ class PRAnalysisService:
                 ),
                 "branch": pr_data.get("head_branch") or "main",
                 "commit_sha": pr_data.get("head_sha") or "HEAD",
+                "organization_id": organization_id,
                 "repository_id": repository_id,
+                "user_id": user_id,
                 "focus_files": [f["file_path"] for f in source_files],
             })
             if db is not None:

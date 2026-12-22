@@ -8,6 +8,7 @@ from app.schemas.validators import validate_branch_name, validate_github_slug
 
 
 class RepositoryReviewJobRequest(BaseModel):
+    repository_id: int | None = None
     owner: str = Field(min_length=1, max_length=255)
     repo_name: str = Field(min_length=1, max_length=255)
     branch: str = Field(default="main", min_length=1, max_length=255)
@@ -31,6 +32,7 @@ class RepositoryReviewJobRequest(BaseModel):
 
 
 class PullRequestReviewJobRequest(BaseModel):
+    repository_id: int | None = None
     owner: str = Field(min_length=1, max_length=255)
     repo_name: str = Field(min_length=1, max_length=255)
     pull_number: int = Field(gt=0)

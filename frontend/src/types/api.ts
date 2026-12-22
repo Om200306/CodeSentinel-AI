@@ -309,6 +309,7 @@ export interface DashboardSummaryResponse {
 }
 
 export interface RepositoryReviewJobRequest {
+  repository_id?: number;
   owner: string;
   repo_name: string;
   branch?: string;
@@ -316,6 +317,7 @@ export interface RepositoryReviewJobRequest {
 }
 
 export interface PullRequestReviewJobRequest {
+  repository_id?: number;
   owner: string;
   repo_name: string;
   pull_number: number;
@@ -516,14 +518,18 @@ export interface ClearMemoryResponse {
 
 
 export type UserRole = "admin" | "developer" | "viewer";
+export type PlatformRole = "super_admin" | "user";
+export type RepoRole = "owner" | "developer" | "viewer";
 
 export interface AuthenticatedUser {
   id: number;
   github_user_id: number;
   username: string;
   email: string | null;
+  email_verified?: boolean;
   avatar_url: string | null;
   role: UserRole;
+  platform_role?: PlatformRole;
   is_active: boolean;
   has_github_token: boolean;
   last_login_at: string | null;
@@ -546,4 +552,262 @@ export interface TokenResponse {
 export interface LogoutResponse {
   logged_out: boolean;
   message: string;
+}
+
+
+export interface OrganizationItem {
+  id: number;
+  name: string;
+  slug: string;
+  status: string;
+  created_by_user_id: number;
+  settings: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  my_org_role?: string;
+  accessible_repository_count?: number;
+}
+
+export interface OrganizationDetailResponse extends OrganizationItem {
+  my_org_role: string;
+  accessible_repository_count: number;
+  member_count: number;
+}
+
+export interface OrganizationMemberItem {
+  id: number;
+  organization_id: number;
+  user_id: number;
+  username: string;
+  email: string | null;
+  avatar_url: string | null;
+  role: string;
+  status: string;
+  joined_at: string;
+}
+
+export interface OrganizationRepositoryItem {
+  id: number;
+  organization_id: number;
+  owner_user_id: number | null;
+  github_repo_id: number;
+  name: string;
+  full_name: string;
+  html_url: string;
+  is_private: boolean;
+  memory_enabled: boolean;
+  status: string;
+  my_role: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepositoryDetailResponse {
+  id: number;
+  organization_id: number;
+  organization_name: string | null;
+  owner_user_id: number;
+  github_installation_id: number | null;
+  github_repo_id: number;
+  name: string;
+  full_name: string;
+  html_url: string;
+  is_private: boolean;
+  memory_enabled: boolean;
+  status: string;
+  settings: Record<string, unknown>;
+  my_role: RepoRole | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepositoryMemberItem {
+  id: number;
+  organization_id: number;
+  repository_id: number;
+  user_id: number;
+  username: string;
+  email: string | null;
+  avatar_url: string | null;
+  role: RepoRole | string;
+  assigned_by_user_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OwnershipTransferResponse {
+  repository_id: number;
+  organization_id: number;
+  previous_owner_user_id: number;
+  previous_owner_new_role: string;
+  new_owner_user_id: number;
+  transferred_at: string;
+}
+
+export interface GitHubInstallationResponse {
+  id: number;
+  organization_id: number;
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  status: string;
+  permissions: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitHubInstallationSetupUrlResponse {
+  setup_url: string;
+  state: string;
+}
+
+export interface GitHubInstallationRepoItem {
+  github_repo_id: number;
+  name: string;
+  full_name: string;
+  html_url: string;
+  private: boolean;
+  default_branch: string | null;
+  already_connected: boolean;
+}
+
+export interface InvitationItem {
+  id: number;
+  organization_id: number;
+  repository_id: number;
+  role: RepoRole | string;
+  invited_github_username: string | null;
+  invited_github_user_id: number | null;
+  invited_email: string | null;
+  status: string;
+  invited_by_user_id: number | null;
+  accepted_by_user_id: number | null;
+  expires_at: string;
+  accepted_at: string | null;
+  created_at: string;
+  invitation_url: string | null;
+  email_dispatched: boolean;
+}
+
+export interface InvitationPreviewResponse {
+  id: number;
+  organization_id: number;
+  organization_name: string;
+  repository_id: number;
+  repository_full_name: string;
+  role: RepoRole | string;
+  invited_github_username: string | null;
+  invited_email: string | null;
+  status: string;
+  expires_at: string;
+  can_accept: boolean;
+  identity_match_reason: string | null;
+}
+
+export interface InvitationAcceptResponse {
+  accepted: boolean;
+  invitation_id: number;
+  organization_id: number;
+  repository_id: number;
+  role: string;
+  accepted_at: string;
+}
+
+export interface RepoPermissionSummary {
+  organization_id: number;
+  role: string;
+  status: string;
+  permissions: string[];
+}
+
+export interface EffectivePermissionsResponse {
+  user_id: number;
+  username: string;
+  platform_role: PlatformRole;
+  is_super_admin: boolean;
+  organizations: Record<number, string>;
+  repositories: Record<number, RepoPermissionSummary>;
+}
+
+export interface AdminUserItem {
+  id: number;
+  github_user_id: number;
+  username: string;
+  email: string | null;
+  email_verified: boolean;
+  avatar_url: string | null;
+  role: string;
+  platform_role: PlatformRole;
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface OrgCreatePayload {
+  name: string;
+  slug: string;
+  settings?: Record<string, unknown>;
+}
+
+export interface RepoConnectPayload {
+  owner: string;
+  repo_name: string;
+  initial_owner_user_id?: number;
+  initial_owner_github_username?: string;
+  github_installation_id?: number;
+}
+
+export interface RepoSettingsPayload {
+  memory_enabled?: boolean;
+  allow_developer_pr_publish?: boolean;
+  auto_review_prs?: boolean;
+}
+
+export interface TransferOwnershipPayload {
+  new_owner_user_id: number;
+  previous_owner_new_role: "developer" | "viewer";
+}
+
+export interface CreateInvitationPayload {
+  role: "developer" | "viewer";
+  github_username?: string;
+  email?: string;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_user_id: number | null;
+  actor_username: string | null;
+  organization_id: number | null;
+  repository_id: number | null;
+  action: string;
+  target_type: string;
+  target_id: string;
+  metadata: Record<string, unknown>;
+  ip_address: string | null;
+  request_id: string | null;
+  created_at: string;
+}
+
+export interface PaginatedAuditLogsResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: AuditLogItem[];
+}
+
+export interface SecurityReadinessCheckItem {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  severity: "critical" | "high" | "medium" | "low";
+  detail: string;
+}
+
+export interface SecurityReadinessResponse {
+  environment: string;
+  ready_for_external_users: boolean;
+  audit_log_retention_days: number;
+  private_repo_data_retention_days: number;
+  checks: SecurityReadinessCheckItem[];
 }

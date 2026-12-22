@@ -5,6 +5,9 @@ import { Topbar } from "@/components/layout/Topbar";
 
 function resolveTitle(pathname: string): string {
   if (pathname === "/") return "Dashboard";
+  if (pathname.startsWith("/organizations")) return "Organizations";
+  if (pathname.startsWith("/invitations")) return "Invitations";
+  if (pathname.startsWith("/repositories/")) return "Repository Settings & Members";
   if (pathname.startsWith("/repositories")) return "Repositories";
   if (pathname.startsWith("/pull-requests")) return "Pull Requests";
   if (pathname.startsWith("/jobs")) return "Background Jobs";

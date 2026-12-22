@@ -45,16 +45,17 @@ class GithubServices:
         if scoped_token:
             return Github(auth=Auth.Token(scoped_token))
 
-        configured = (settings.GITHUB_TOKEN or "").strip()
-        if not configured:
-            raise RuntimeError(
-                "GitHub authentication token is not available. Please sign in with GitHub."
-            )
+        if settings.ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK:
+            configured = (settings.GITHUB_TOKEN or "").strip()
+            if configured:
+                if self._default_client is None or self._default_token != configured:
+                    self._default_client = Github(auth=Auth.Token(configured))
+                    self._default_token = configured
+                return self._default_client
 
-        if self._default_client is None or self._default_token != configured:
-            self._default_client = Github(auth=Auth.Token(configured))
-            self._default_token = configured
-        return self._default_client
+        raise RuntimeError(
+            "GitHub authentication token is not available for this repository or session."
+        )
 
     def get_authenticated_user(self) -> dict:
         """Return the authenticated GitHub user's identity metadata."""
@@ -68,13 +69,32 @@ class GithubServices:
 
     @staticmethod
     def get_user_by_token(token: str) -> dict:
-        """Verify a caller-supplied GitHub token and return its user identity."""
+        """Verify a caller-supplied GitHub token and return its user identity and verified email."""
         client = Github(auth=Auth.Token(token))
         gh_user = client.get_user()
+        email = getattr(gh_user, "email", None)
+        email_verified = False
+        try:
+            emails = gh_user.get_emails()
+            primary_verified = next(
+                (item for item in emails if getattr(item, "verified", False) and getattr(item, "primary", False)),
+                None,
+            )
+            any_verified = primary_verified or next(
+                (item for item in emails if getattr(item, "verified", False)),
+                None,
+            )
+            if any_verified is not None:
+                email = getattr(any_verified, "email", email)
+                email_verified = True
+        except Exception:  # noqa: BLE001
+            email_verified = False
+
         return {
             "github_user_id": gh_user.id,
             "username": gh_user.login,
-            "email": getattr(gh_user, "email", None),
+            "email": email,
+            "email_verified": email_verified,
             "avatar_url": getattr(gh_user, "avatar_url", None),
         }
 

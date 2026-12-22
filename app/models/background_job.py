@@ -39,6 +39,12 @@ class BackgroundJob(Base):
             "status",
             "started_at",
         ),
+        Index(
+            "ix_background_jobs_org_repo_status",
+            "organization_id",
+            "repository_id",
+            "status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -60,6 +66,12 @@ class BackgroundJob(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
+    )
+
+    organization_id: Mapped[int | None] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
     )
 
     repository_id: Mapped[int | None] = mapped_column(
@@ -136,6 +148,7 @@ class BackgroundJob(Base):
     )
 
     user = relationship("User")
+    organization = relationship("Organization")
     repository = relationship("Repository")
     pull_request = relationship("PullRequest")
     review = relationship("Review")

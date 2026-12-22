@@ -17,9 +17,14 @@ import { RecentActivityTable } from "@/components/dashboard/RecentActivityTable"
 import { SeverityChart } from "@/components/dashboard/SeverityChart";
 import { StatCard } from "@/components/dashboard/StatCard";
 import { TestExecutionChart } from "@/components/dashboard/TestExecutionChart";
+import { useOptionalTenant } from "@/context/TenantContext";
+import { useRepoPermissions } from "@/hooks/usePermission";
 import type { DashboardSummaryResponse } from "@/types/api";
 
 export function Dashboard() {
+  const tenant = useOptionalTenant();
+  const activeOrgId = tenant?.activeOrgId ?? null;
+  const { canAnyReviewableRepo } = useRepoPermissions(null);
   const [summary, setSummary] = useState<DashboardSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -28,14 +33,14 @@ export function Dashboard() {
     setLoading(true);
     setError(null);
     try {
-      const data = await historyService.getDashboardSummary();
+      const data = await historyService.getDashboardSummary(activeOrgId ?? undefined);
       setSummary(data);
     } catch (err) {
       setError(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeOrgId]);
 
   useEffect(() => {
     void loadDashboard();
@@ -76,12 +81,14 @@ export function Dashboard() {
           >
             Manage Repositories
           </Link>
-          <Link
-            to="/pull-requests"
-            className="rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-700 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-900/60"
-          >
-            Review Pull Request
-          </Link>
+          {canAnyReviewableRepo && (
+            <Link
+              to="/pull-requests"
+              className="rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-700 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-900/60"
+            >
+              Review Pull Request
+            </Link>
+          )}
         </div>
       </div>
 

@@ -8,6 +8,7 @@ from app.schemas.validators import validate_safe_file_path
 class CodeAnalysisRequest(BaseModel):
     code: str = Field(max_length=500_000)
     file_path: str = Field(min_length=1, max_length=1000)
+    repository_id: int | None = None
     language: Literal[
         "python",
         "javascript",
