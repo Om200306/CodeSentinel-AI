@@ -523,13 +523,16 @@ export type RepoRole = "owner" | "developer" | "viewer";
 
 export interface AuthenticatedUser {
   id: number;
-  github_user_id: number;
+  github_user_id: number | null;
   username: string;
   email: string | null;
   email_verified?: boolean;
   avatar_url: string | null;
   role: UserRole;
   platform_role?: PlatformRole;
+  account_status?: string;
+  auth_policy?: string;
+  auth_method?: string;
   is_active: boolean;
   has_github_token: boolean;
   last_login_at: string | null;
@@ -731,13 +734,15 @@ export interface EffectivePermissionsResponse {
 
 export interface AdminUserItem {
   id: number;
-  github_user_id: number;
+  github_user_id: number | null;
   username: string;
   email: string | null;
   email_verified: boolean;
   avatar_url: string | null;
   role: string;
   platform_role: PlatformRole;
+  account_status?: string;
+  auth_policy?: string;
   is_active: boolean;
   last_login_at: string | null;
   created_at: string;
@@ -810,4 +815,111 @@ export interface SecurityReadinessResponse {
   audit_log_retention_days: number;
   private_repo_data_retention_days: number;
   checks: SecurityReadinessCheckItem[];
+}
+
+// Passwordless Admin Passkey Authentication & Centralized Verification
+export interface WebAuthnOptionsResponse {
+  challenge_id: string;
+  public_key: Record<string, unknown>;
+}
+
+export interface StepUpVerifyResponse {
+  verified: boolean;
+  expires_in: number;
+}
+
+export interface CreateOrgAdminPayload {
+  email: string;
+  username?: string;
+  organization_id: number;
+  role: "org_admin";
+}
+
+export interface CreateOrgAdminResponse {
+  request_id: string;
+  user_id: number;
+  email: string;
+  organization_id: number;
+  requested_role: string;
+  status: string;
+  email_delivery_status: string;
+  expires_at: string;
+  enrollment_handoff_code: string;
+}
+
+export interface AdminVerificationPreview {
+  request_id: string;
+  request_type: string;
+  target_email: string | null;
+  target_username: string | null;
+  requested_role: string;
+  organization_id: number | null;
+  organization_name: string | null;
+  status: string;
+  email_delivery_status: string;
+  created_at: string;
+  expires_at: string;
+  approved_at: string | null;
+  rejected_at: string | null;
+  consumed_at: string | null;
+}
+
+export interface PasskeyEnrollmentCreatedResponse {
+  request_id: string;
+  request_type: string;
+  status: string;
+  email_delivery_status: string;
+  expires_at: string;
+}
+
+export interface PasskeyRegisterVerifyResponse {
+  credential_id: string;
+  credential_name: string;
+  account_activated: boolean;
+  status: string;
+}
+
+export interface PasskeyItem {
+  id: number;
+  credential_id: string;
+  credential_name: string;
+  transports: string[];
+  device_type: string | null;
+  backup_eligible: boolean;
+  backup_state: boolean;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface PasskeyListResponse {
+  items: PasskeyItem[];
+}
+
+export interface PasskeyRevokeResponse {
+  revoked: boolean;
+  credential_id: string;
+}
+
+export interface AdminProfileResponse {
+  id: number;
+  username: string;
+  email: string | null;
+  email_verified: boolean;
+  role: string;
+  platform_role: PlatformRole;
+  account_status: string;
+  auth_policy: string;
+  auth_method: string;
+  is_active: boolean;
+  active_passkey_count: number;
+  requires_backup_passkey: boolean;
+  admin_org_ids: number[];
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface AdminRecoveryResponse {
+  accepted: boolean;
+  message: string;
 }

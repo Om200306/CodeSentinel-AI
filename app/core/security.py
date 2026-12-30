@@ -31,7 +31,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"""(?i)\b(API_KEY|LLM_API_KEY|EMBEDDING_API_KEY|SECRET_KEY|JWT_SECRET_KEY|PASSWORD|AUTH_TOKEN|DATABASE_URL|GITHUB_TOKEN|GITHUB_OAUTH_CLIENT_SECRET|GITHUB_WEBHOOK_SECRET|GITHUB_APP_PRIVATE_KEY|GITHUB_TOKEN_ENCRYPTION_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY)\s*=\s*(['"]?)[^\s'"]{4,}\2"""
+            r"""(?i)\b(API_KEY|LLM_API_KEY|EMBEDDING_API_KEY|SECRET_KEY|JWT_SECRET_KEY|PASSWORD|SMTP_PASSWORD|AUTH_TOKEN|DATABASE_URL|GITHUB_TOKEN|GITHUB_OAUTH_CLIENT_SECRET|GITHUB_WEBHOOK_SECRET|GITHUB_APP_PRIVATE_KEY|GITHUB_TOKEN_ENCRYPTION_KEY|GROQ_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|ADMIN_VERIFICATION_TOKEN|ENROLLMENT_SECRET|RECOVERY_SECRET)\s*=\s*(['"]?)[^\s'"]{4,}\2"""
         ),
         r"\1=[REDACTED]",
     ),
@@ -105,8 +105,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "Permissions-Policy",
             "camera=(), microphone=(), geolocation=()",
         )
-        if request.url.path.startswith(("/auth", "/admin")):
+        if request.url.path.startswith(("/auth", "/admin", "/api/v1/auth", "/api/v1/admin")):
             response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Pragma", "no-cache")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        )
         if self.enable_hsts:
             response.headers.setdefault(
                 "Strict-Transport-Security",
@@ -150,6 +155,7 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
 
 ACCESS_COOKIE_NAME = "codesentinel_access_token"
 REFRESH_COOKIE_NAME = "codesentinel_refresh_token"
+ENROLL_COOKIE_NAME = "codesentinel_enroll_session"
 
 
 class CsrfOriginMiddleware(BaseHTTPMiddleware):

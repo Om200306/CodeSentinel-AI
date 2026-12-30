@@ -164,18 +164,27 @@ def test_super_admin_guard_platform_role_management_and_session_revocation(phase
         == 409
     )
 
-    # Promote regular user -> super_admin
+    # Direct unapproved promotion regular user -> super_admin is blocked (403)
     prom = client.patch(
         f"/admin/users/{regular.id}/platform-role",
         headers=sa_hdr,
         json={"platform_role": "super_admin"},
     )
-    assert prom.status_code == 200
-    assert prom.json()["platform_role"] == "super_admin"
+    assert prom.status_code == 403
 
-    # Demote back -> user, revoking active sessions for safety
+    # Existing secondary Super Admin can still be demoted -> user, revoking active sessions
+    second_sa = User(
+        github_user_id=99,
+        username="sa2",
+        role="admin",
+        platform_role="super_admin",
+        is_active=True,
+    )
+    db.add(second_sa)
+    db.commit()
+    auth_service.create_session_tokens(db=db, user=second_sa)
     dem = client.patch(
-        f"/admin/users/{regular.id}/platform-role",
+        f"/admin/users/{second_sa.id}/platform-role",
         headers=sa_hdr,
         json={"platform_role": "user"},
     )
@@ -183,7 +192,7 @@ def test_super_admin_guard_platform_role_management_and_session_revocation(phase
     assert dem.json()["platform_role"] == "user"
     assert (
         db.query(AuthSession)
-        .filter(AuthSession.user_id == regular.id, AuthSession.revoked_at.is_(None))
+        .filter(AuthSession.user_id == second_sa.id, AuthSession.revoked_at.is_(None))
         .count()
         == 0
     )

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { LogOut, RefreshCw, Server, Shield, Sliders, UserCheck } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { API_BASE_URL, getApiErrorMessage } from "@/api/axios";
 import { reviewService } from "@/api/reviewService";
 import { StatusBadge } from "@/components/common/Badge";
@@ -31,26 +31,36 @@ export function Settings() {
     return window.localStorage.getItem(POLL_KEY) ?? "2500";
   });
 
+  const isPasskeySession = auth?.user?.auth_method === "passkey";
+  const authLoading = auth?.loading ?? false;
+
   const checkConnections = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [healthRes, ghRes] = await Promise.all([
-        reviewService.getHealthStatus(),
-        reviewService.getGitHubConnection(),
-      ]);
-      setHealth(healthRes);
-      setGithub(ghRes);
+      if (isPasskeySession) {
+        const healthRes = await reviewService.getHealthStatus();
+        setHealth(healthRes);
+        setGithub(null);
+      } else {
+        const [healthRes, ghRes] = await Promise.all([
+          reviewService.getHealthStatus(),
+          reviewService.getGitHubConnection(),
+        ]);
+        setHealth(healthRes);
+        setGithub(ghRes);
+      }
     } catch (err) {
       setError(getApiErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isPasskeySession]);
 
   useEffect(() => {
+    if (authLoading) return;
     void checkConnections();
-  }, [checkConnections]);
+  }, [authLoading, checkConnections]);
 
   const handlePollChange = (value: string) => {
     setPollInterval(value);
@@ -106,7 +116,13 @@ export function Settings() {
                   GitHub Integration
                 </dt>
                 <dd>
-                  <StatusBadge status={github?.status === "connected" ? "success" : "failure"} />
+                  {isPasskeySession ? (
+                    <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                      GitHub App (Passkey session)
+                    </span>
+                  ) : (
+                    <StatusBadge status={github?.status === "connected" ? "success" : "failure"} />
+                  )}
                 </dd>
               </div>
               {github && (
@@ -213,9 +229,20 @@ export function Settings() {
               </p>
             </div>
             <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">OAuth Token Status</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Authentication Method</p>
               <p className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-                {auth.user.has_github_token ? "Encrypted server-side" : "Not linked"}
+                {auth.user.auth_method === "passkey" ? (
+                  <Link
+                    to="/admin/security"
+                    className="text-purple-600 hover:underline dark:text-purple-400"
+                  >
+                    Passkey (WebAuthn) — Manage
+                  </Link>
+                ) : auth.user.has_github_token ? (
+                  "GitHub OAuth (encrypted server-side)"
+                ) : (
+                  "GitHub OAuth"
+                )}
               </p>
             </div>
           </div>

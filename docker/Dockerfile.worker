@@ -48,4 +48,4 @@ USER 10001:10001
 
 STOPSIGNAL SIGTERM
 
-CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,celery", "--loglevel=INFO"]
+CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,emails,celery", "--loglevel=INFO"]

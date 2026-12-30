@@ -45,6 +45,25 @@ const ReviewDetails = lazy(() =>
 const Settings = lazy(() =>
   import("@/pages/Settings").then((m) => ({ default: m.Settings })),
 );
+const AdminLogin = lazy(() =>
+  import("@/pages/admin/AdminLogin").then((m) => ({ default: m.AdminLogin })),
+);
+const AdminVerificationReview = lazy(() =>
+  import("@/pages/admin/AdminVerificationReview").then((m) => ({
+    default: m.AdminVerificationReview,
+  })),
+);
+const AdminEnrollment = lazy(() =>
+  import("@/pages/admin/AdminEnrollment").then((m) => ({ default: m.AdminEnrollment })),
+);
+const AdminSecuritySettings = lazy(() =>
+  import("@/pages/admin/AdminSecuritySettings").then((m) => ({
+    default: m.AdminSecuritySettings,
+  })),
+);
+const AdminRecovery = lazy(() =>
+  import("@/pages/admin/AdminRecovery").then((m) => ({ default: m.AdminRecovery })),
+);
 
 function LazyPage({ children }: { children: React.ReactNode }) {
   return (
@@ -60,10 +79,21 @@ export function App() {
       <ThemeProvider>
         <ToastProvider>
           <BrowserRouter>
-            <AuthProvider>
-              <Routes>
-                <Route path="/login" element={<Login />} />
-                <Route path="/auth/callback" element={<AuthCallback />} />
+            <Routes>
+              <Route path="/admin/enroll" element={<LazyPage><AdminEnrollment /></LazyPage>} />
+              <Route
+                path="/admin/verification/review"
+                element={<LazyPage><AdminVerificationReview /></LazyPage>}
+              />
+              <Route path="/admin/recovery" element={<LazyPage><AdminRecovery /></LazyPage>} />
+              <Route
+                path="*"
+                element={
+                  <AuthProvider>
+                    <Routes>
+                      <Route path="/login" element={<Login />} />
+                      <Route path="/auth/callback" element={<AuthCallback />} />
+                      <Route path="/admin/login" element={<LazyPage><AdminLogin /></LazyPage>} />
 
                 <Route
                   element={
@@ -171,10 +201,23 @@ export function App() {
                       </LazyPage>
                     }
                   />
+                  <Route
+                    path="/admin/security"
+                    element={
+                      <ProtectedRoute requirePasskeyAuth>
+                        <LazyPage>
+                          <AdminSecuritySettings />
+                        </LazyPage>
+                      </ProtectedRoute>
+                    }
+                  />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Route>
-              </Routes>
-            </AuthProvider>
+                    </Routes>
+                  </AuthProvider>
+                }
+              />
+            </Routes>
           </BrowserRouter>
         </ToastProvider>
       </ThemeProvider>

@@ -47,6 +47,24 @@ _AUTH_PREFIXES: tuple[str, ...] = (
     "/api/v1/invitations/",
 )
 
+_ADMIN_VERIFY_PREFIXES: tuple[str, ...] = (
+    "/admin/verification/",
+    "/api/v1/admin/verification/",
+    "/admin/passkeys/enrollment/",
+    "/api/v1/admin/passkeys/enrollment/",
+    "/admin/users",
+    "/api/v1/admin/users",
+)
+
+_ADMIN_AUTH_PREFIXES: tuple[str, ...] = (
+    "/admin/auth/",
+    "/api/v1/admin/auth/",
+    "/admin/passkeys/register/",
+    "/api/v1/admin/passkeys/register/",
+    "/admin/passkeys/enrollment/bind",
+    "/api/v1/admin/passkeys/enrollment/bind",
+)
+
 
 class DistributedRateLimiter:
     """Redis-backed fixed-window rate limiter with in-memory fallback."""
@@ -89,7 +107,8 @@ class DistributedRateLimiter:
             return allowed, limit, remaining, reset_at
         except (RedisError, RuntimeError, ValueError) as exc:
             logger.debug("Redis rate-limiter fallback active for key=%s: %s", key, exc)
-            if not settings.RATE_LIMIT_FAIL_OPEN:
+            is_critical_admin = key.startswith(("admin_auth:", "admin_verify:")) and settings.is_production
+            if not settings.RATE_LIMIT_FAIL_OPEN or is_critical_admin:
                 return False, limit, 0, reset_at
             return self._check_memory(key=key, limit=limit, window_seconds=window_seconds, now=now)
         finally:
@@ -145,6 +164,10 @@ def _resolve_rate_limit_subject(request: Request) -> str:
 
 
 def _resolve_tier_and_limit(path: str, method: str) -> tuple[str, int]:
+    if path.startswith(_ADMIN_AUTH_PREFIXES):
+        return "admin_auth", max(1, int(settings.RATE_LIMIT_ADMIN_AUTH_PER_MINUTE))
+    if method in {"POST", "PUT", "PATCH", "DELETE"} and path.startswith(_ADMIN_VERIFY_PREFIXES):
+        return "admin_verify", max(1, int(settings.RATE_LIMIT_ADMIN_VERIFY_PER_MINUTE))
     if path.startswith(_AUTH_PREFIXES):
         return "auth", max(1, int(settings.RATE_LIMIT_AUTH_PER_MINUTE))
     if method in {"POST", "PUT", "PATCH"} and path.startswith(_REVIEW_PREFIXES):

@@ -1,4 +1,5 @@
 import { NavLink } from "react-router-dom";
+import { useOptionalAuth } from "@/context/AuthContext";
 import { useOptionalTenant } from "@/context/TenantContext";
 import {
   Activity,
@@ -32,8 +33,13 @@ interface SidebarProps {
 }
 
 export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
+  const auth = useOptionalAuth();
   const tenant = useOptionalTenant();
   const pendingInviteCount = tenant?.pendingInvitations.length ?? 0;
+  const isPasskeyAdmin = auth?.user?.auth_method === "passkey";
+  const items = isPasskeyAdmin
+    ? [...NAV_ITEMS, { to: "/admin/security", label: "Admin Security", icon: ShieldCheck, end: false }]
+    : NAV_ITEMS;
   const navContent = (
     <div className="flex h-full flex-col">
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
@@ -61,7 +67,7 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
       </div>
 
       <nav className="flex-1 space-y-1 p-3" aria-label="Primary">
-        {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+        {items.map(({ to, label, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}

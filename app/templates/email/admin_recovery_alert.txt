@@ -1,0 +1,14 @@
+CodeSentinel AI — Administrative Account Recovery Request Alert
+
+Someone submitted a passkey recovery request for an administrative account.
+
+Target Email: {target_email}
+Requested At: {requested_at}
+Source IP:    {request_ip}
+Reason:       {reason}
+
+IMPORTANT:
+- This email does NOT contain an approval or enrollment link.
+- Email approval alone cannot take over an existing Admin account.
+- After verifying the administrator's identity out-of-band, an infrastructure operator must execute:
+  python -m app.cli initiate-admin-recovery --email {target_email} --revoke-all-keys

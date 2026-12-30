@@ -8,7 +8,7 @@ from app.config import settings
 from app.database.base import Base
 from app.database.session import get_db
 from app.main import app
-from app.models import AuditLog, OrganizationMember, Repository, RepositoryMember, User
+from app.models import AuditLog, BackgroundJob, OrganizationMember, Repository, RepositoryMember, User
 from app.services.auth_service import auth_service
 from app.services.github_service import github_services
 
@@ -342,6 +342,15 @@ def test_atomic_ownership_transfer_and_cross_org_guards(repo_rbac_client_db, mon
     assert arch.status_code == 200
     assert arch.json()["status"] == "archived"
 
+    # Cross-org owner assignment must return 404 (not 500 IntegrityError)
+    cross_org_resp = client.post(
+        f"/api/v1/admin/organizations/{org_b_id}/repositories/{repo_id}/assign-owner",
+        headers=sa_hdr,
+        json={"github_username": "bob", "previous_owner_new_role": "developer"},
+    )
+    assert cross_org_resp.status_code == 404
+    assert "Repository not found in this organization" in cross_org_resp.json()["detail"]
+
     # Super Admin can reassign owner via /admin/organizations/{org_id}/repositories/{repo_id}/assign-owner
     assign_resp = client.post(
         f"/api/v1/admin/organizations/{org_a_id}/repositories/{repo_id}/assign-owner",
@@ -356,3 +365,145 @@ def test_atomic_ownership_transfer_and_cross_org_guards(repo_rbac_client_db, mon
     assert "repo.ownership_transferred" in audit_actions
     assert "repo.archived" in audit_actions
     assert "repo.owner_assigned" in audit_actions
+
+
+def test_connect_repository_without_github_token_returns_400(repo_rbac_client_db, monkeypatch):
+    """Passkey admins without a GitHub token get HTTP 400 instructing them to use a GitHub App installation."""
+    client, db = repo_rbac_client_db
+    monkeypatch.setattr(settings, "ALLOW_GLOBAL_GITHUB_TOKEN_FALLBACK", False)
+
+    sa = User(
+        github_user_id=None,
+        username="sa-passkey",
+        email="sa@example.com",
+        role="admin",
+        platform_role="super_admin",
+        auth_policy="passkey_only",
+        account_status="active",
+        is_active=True,
+        encrypted_github_token=None,
+    )
+    org_admin = User(
+        github_user_id=None,
+        username="org-admin-passkey",
+        email="orgadmin@example.com",
+        role="developer",
+        platform_role="user",
+        auth_policy="passkey_only",
+        account_status="active",
+        is_active=True,
+        encrypted_github_token=None,
+    )
+    owner = User(github_user_id=101, username="repo-owner", platform_role="user")
+    db.add_all([sa, org_admin, owner])
+    db.commit()
+
+    sa_hdr = {
+        "Authorization": f"Bearer {auth_service.create_access_token(sa, auth_method='passkey', user_verified=True)}"
+    }
+    org_admin_hdr = {
+        "Authorization": f"Bearer {auth_service.create_access_token(org_admin, auth_method='passkey', user_verified=True)}"
+    }
+
+    org_id = client.post(
+        "/api/v1/admin/organizations",
+        headers=sa_hdr,
+        json={"name": "Passkey Org", "slug": "passkey-org"},
+    ).json()["id"]
+    db.add(OrganizationMember(organization_id=org_id, user_id=org_admin.id, role="org_admin", status="active"))
+    db.commit()
+
+    admin_resp = client.post(
+        f"/api/v1/admin/organizations/{org_id}/repositories",
+        headers=sa_hdr,
+        json={
+            "owner": "acme",
+            "repo_name": "core",
+            "initial_owner_user_id": owner.id,
+        },
+    )
+    assert admin_resp.status_code == 400
+    assert "GitHub App installation" in admin_resp.json()["detail"]
+
+    org_resp = client.post(
+        f"/api/v1/organizations/{org_id}/repositories",
+        headers=org_admin_hdr,
+        json={
+            "owner": "acme",
+            "repo_name": "core",
+            "initial_owner_user_id": owner.id,
+        },
+    )
+    assert org_resp.status_code == 400
+    assert "GitHub App installation" in org_resp.json()["detail"]
+
+
+def test_assign_owner_adopts_legacy_repo_without_organization(repo_rbac_client_db):
+    """Assigning an owner to a legacy repo (organization_id IS NULL) adopts it cleanly into the org."""
+    client, db = repo_rbac_client_db
+
+    sa = User(github_user_id=1, username="sa-adopt", platform_role="super_admin")
+    legacy_owner = User(github_user_id=50, username="legacy-user", platform_role="user")
+    db.add_all([sa, legacy_owner])
+    db.commit()
+
+    sa_hdr = {"Authorization": f"Bearer {auth_service.create_access_token(sa)}"}
+    org_id = client.post(
+        "/api/v1/admin/organizations",
+        headers=sa_hdr,
+        json={"name": "Adopt Org", "slug": "adopt-org"},
+    ).json()["id"]
+
+    legacy_repo = Repository(
+        user_id=legacy_owner.id,
+        organization_id=None,
+        owner_user_id=None,
+        github_repo_id=9001,
+        name="legacy-repo",
+        full_name="legacy-user/legacy-repo",
+        html_url="https://github.com/legacy-user/legacy-repo",
+        status="active",
+    )
+    db.add(legacy_repo)
+    db.flush()
+
+    legacy_job = BackgroundJob(
+        task_id="legacy-job-1",
+        task_type="repository_review",
+        status="completed",
+        user_id=legacy_owner.id,
+        organization_id=None,
+        repository_id=legacy_repo.id,
+    )
+    db.add(legacy_job)
+    db.commit()
+
+    resp = client.post(
+        f"/api/v1/admin/organizations/{org_id}/repositories/{legacy_repo.id}/assign-owner",
+        headers=sa_hdr,
+        json={"github_username": "legacy-user", "previous_owner_new_role": "developer"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["organization_id"] == org_id
+    assert body["repository_id"] == legacy_repo.id
+    assert body["user_id"] == legacy_owner.id
+    assert body["role"] == "owner"
+
+    db.expire_all()
+    refreshed_repo = db.get(Repository, legacy_repo.id)
+    assert refreshed_repo is not None
+    assert refreshed_repo.organization_id == org_id
+    assert refreshed_repo.owner_user_id == legacy_owner.id
+
+    refreshed_job = db.get(BackgroundJob, legacy_job.id)
+    assert refreshed_job is not None
+    assert refreshed_job.organization_id == org_id
+
+    audit = (
+        db.query(AuditLog)
+        .filter_by(action="repo.owner_assigned", repository_id=legacy_repo.id)
+        .one()
+    )
+    assert audit.organization_id == org_id
+    assert audit.metadata_json.get("legacy_repo_adopted") is True

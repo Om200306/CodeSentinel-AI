@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Navigate, useLocation } from "react-router-dom";
+import { Link, Navigate, useLocation } from "react-router-dom";
 import { Github, Lock, ShieldCheck } from "lucide-react";
 import { getApiErrorMessage } from "@/api/axios";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
@@ -91,6 +91,15 @@ export function Login() {
             <span>
               GitHub OAuth tokens are encrypted server-side and never exposed to the browser.
             </span>
+          </div>
+
+          <div className="border-t border-slate-200 pt-3 text-center text-xs dark:border-slate-800">
+            <Link
+              to="/admin/login"
+              className="font-medium text-purple-600 hover:underline dark:text-purple-400"
+            >
+              Administrator? Sign in with Passkey →
+            </Link>
           </div>
         </div>
       </div>

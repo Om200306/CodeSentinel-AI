@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, false, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -51,6 +51,25 @@ class AuthSession(Base):
     ip_address: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,
+    )
+
+    auth_method: Mapped[str] = mapped_column(
+        String(30),
+        default="github_oauth",
+        server_default=text("'github_oauth'"),
+        nullable=False,
+    )
+
+    authenticated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    user_verified: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=false(),
+        nullable=False,
     )
 
     created_at: Mapped[datetime] = mapped_column(

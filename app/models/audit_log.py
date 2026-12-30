@@ -62,6 +62,10 @@ class AuditLog(Base):
 
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
+    user_agent: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

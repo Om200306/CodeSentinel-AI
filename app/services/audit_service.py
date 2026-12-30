@@ -23,6 +23,14 @@ _SENSITIVE_KEY_PARTS = frozenset({
     "signature",
     "dsn",
     "encrypted",
+    "challenge",
+    "attestation",
+    "assertion",
+    "enrollment_secret",
+    "handoff",
+    "recovery_secret",
+    "approval_token",
+    "public_key",
 })
 
 
@@ -63,6 +71,8 @@ class AuditService:
         metadata: dict[str, Any] | None = None,
         ip_address: str | None = None,
         request_id: str | None = None,
+        user_agent: str | None = None,
+        status: str | None = None,
     ) -> AuditLog:
         """Append an immutable, secret-redacted AuditLog entry with request context."""
         ctx = get_log_context()
@@ -79,6 +89,8 @@ class AuditService:
             metadata_json=sanitized_meta if isinstance(sanitized_meta, dict) else {},
             ip_address=str(resolved_ip)[:64] if resolved_ip else None,
             request_id=str(resolved_request_id)[:64] if resolved_request_id else None,
+            user_agent=str(user_agent)[:500] if user_agent else None,
+            status=str(status)[:20] if status else None,
         )
         db.add(entry)
         return entry

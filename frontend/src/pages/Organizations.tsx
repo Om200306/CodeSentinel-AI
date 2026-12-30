@@ -14,6 +14,7 @@ import { auditService } from "@/api/auditService";
 import { getApiErrorMessage } from "@/api/axios";
 import { organizationService } from "@/api/organizationService";
 import { repositoryService } from "@/api/repositoryService";
+import { CreateOrgAdminModal } from "@/components/admin/CreateOrgAdminModal";
 import { Card } from "@/components/common/Card";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ErrorBanner } from "@/components/common/ErrorBanner";
@@ -88,6 +89,7 @@ export function Organizations() {
   const [assignRepoId, setAssignRepoId] = useState("");
   const [assignOwnerUsername, setAssignOwnerUsername] = useState("");
   const [assigningOwner, setAssigningOwner] = useState(false);
+  const [showCreateOrgAdmin, setShowCreateOrgAdmin] = useState(false);
 
   // Audit & Security state
   const [orgAuditLogs, setOrgAuditLogs] = useState<AuditLogItem[]>([]);
@@ -97,6 +99,7 @@ export function Organizations() {
     null,
   );
 
+  const isPasskeySession = user?.auth_method === "passkey";
   const canManageInstallations =
     isSuperAdmin || detail?.my_org_role === "org_admin";
 
@@ -128,20 +131,32 @@ export function Organizations() {
           ]);
           setInstallations(instList);
           setOrgAuditLogs(orgAuditRes.items);
+          setConnectInstallPk((prev) => {
+            if (prev && instList.some((inst) => String(inst.id) === prev)) {
+              return prev;
+            }
+            if (isPasskeySession) {
+              const firstActive = instList.find((inst) => inst.status === "active") ?? instList[0];
+              return firstActive ? String(firstActive.id) : "";
+            }
+            return "";
+          });
         } catch {
           setInstallations([]);
           setOrgAuditLogs([]);
+          setConnectInstallPk("");
         }
       } else {
         setInstallations([]);
         setOrgAuditLogs([]);
+        setConnectInstallPk("");
       }
     } catch (err) {
       setOrgError(getApiErrorMessage(err));
     } finally {
       setLoadingOrg(false);
     }
-  }, [activeOrgId, isSuperAdmin]);
+  }, [activeOrgId, isSuperAdmin, isPasskeySession]);
 
   const loadAdminConsole = useCallback(async () => {
     if (!isSuperAdmin) return;
@@ -250,6 +265,15 @@ export function Organizations() {
   const handleConnectRepo = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeOrgId || !connectOwner.trim() || !connectRepoName.trim()) return;
+    if (isPasskeySession && !connectInstallPk) {
+      showToast({
+        title: "GitHub App installation required",
+        description:
+          "Link and select a GitHub App installation for this organization before connecting a repository.",
+        variant: "warning",
+      });
+      return;
+    }
     setConnectingRepo(true);
     try {
       const payload = {
@@ -374,13 +398,13 @@ export function Organizations() {
     }
   };
 
-  const handleTogglePlatformRole = async (target: AdminUserItem) => {
-    const nextRole = target.platform_role === "super_admin" ? "user" : "super_admin";
+  const handleDemoteSuperAdmin = async (target: AdminUserItem) => {
+    if (target.platform_role !== "super_admin") return;
     try {
-      await organizationService.adminUpdatePlatformRole(target.id, nextRole);
+      await organizationService.adminUpdatePlatformRole(target.id, "user");
       showToast({
         title: "Platform role updated",
-        description: `@${target.username} is now ${nextRole}.`,
+        description: `@${target.username} was demoted to user.`,
         variant: "success",
       });
       await loadAdminConsole();
@@ -686,7 +710,11 @@ export function Organizations() {
                   onChange={(e) => setConnectInstallPk(e.target.value)}
                   className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
                 >
-                  <option value="">No GitHub App Installation (OAuth)</option>
+                  <option value="">
+                    {isPasskeySession
+                      ? "Select a GitHub App Installation (required)"
+                      : "No GitHub App Installation (OAuth)"}
+                  </option>
                   {installations.map((inst) => (
                     <option key={inst.id} value={inst.id}>
                       App #{inst.installation_id} ({inst.account_login})
@@ -856,7 +884,20 @@ export function Organizations() {
               </div>
             </Card>
 
-            <Card title="Platform Users" subtitle={`${adminUsers.length} registered accounts`}>
+            <Card
+              title="Platform Users"
+              subtitle={`${adminUsers.length} registered accounts`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setShowCreateOrgAdmin(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-purple-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-purple-500"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create Org Admin
+                </button>
+              }
+            >
               <div className="max-h-96 space-y-2 overflow-y-auto">
                 {adminUsers.map((u) => (
                   <div
@@ -872,13 +913,15 @@ export function Organizations() {
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleTogglePlatformRole(u)}
-                        className="rounded border border-slate-200 px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200"
-                      >
-                        {u.platform_role === "super_admin" ? "Demote User" : "Make Super Admin"}
-                      </button>
+                      {u.platform_role === "super_admin" && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDemoteSuperAdmin(u)}
+                          className="rounded border border-slate-200 px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200"
+                        >
+                          Demote User
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleToggleUserStatus(u)}
@@ -985,6 +1028,14 @@ export function Organizations() {
             </Card>
           </div>
         </div>
+      )}
+      {showCreateOrgAdmin && (
+        <CreateOrgAdminModal
+          organizations={adminOrgs}
+          defaultOrgId={activeOrgId}
+          onClose={() => setShowCreateOrgAdmin(false)}
+          onCreated={() => void loadAdminConsole()}
+        />
       )}
     </div>
   );

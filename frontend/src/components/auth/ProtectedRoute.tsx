@@ -11,6 +11,7 @@ interface ProtectedRouteProps {
   allowedRoles?: UserRole[];
   requireSuperAdmin?: boolean;
   requireOrgAdmin?: boolean;
+  requirePasskeyAuth?: boolean;
 }
 
 export function ProtectedRoute({
@@ -18,6 +19,7 @@ export function ProtectedRoute({
   allowedRoles,
   requireSuperAdmin = false,
   requireOrgAdmin = false,
+  requirePasskeyAuth = false,
 }: ProtectedRouteProps) {
   const { user, loading } = useAuth();
   const tenant = useOptionalTenant();
@@ -32,7 +34,12 @@ export function ProtectedRoute({
   }
 
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+    const loginPath = requirePasskeyAuth ? "/admin/login" : "/login";
+    return <Navigate to={loginPath} replace state={{ from: location.pathname + location.search }} />;
+  }
+
+  if (requirePasskeyAuth && user.auth_method !== "passkey") {
+    return <Navigate to="/admin/login" replace state={{ from: location.pathname + location.search }} />;
   }
 
   const isSuperAdmin =

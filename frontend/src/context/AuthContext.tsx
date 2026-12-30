@@ -6,7 +6,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { registerSessionExpiredHandler, setAccessToken } from "@/api/axios";
+import { registerSessionExpiredHandler, setAccessToken, setAuthMethod } from "@/api/axios";
+import { adminAuthService } from "@/api/adminAuthService";
 import { authService } from "@/api/authService";
 import type { AuthenticatedUser, UserRole } from "@/types/api";
 
@@ -17,6 +18,7 @@ interface AuthContextValue {
   clearSessionExpired: () => void;
   startGitHubLogin: () => Promise<void>;
   completeOAuthExchange: (code: string, state: string) => Promise<AuthenticatedUser>;
+  loginWithPasskey: (challengeId: string, credential: unknown) => Promise<AuthenticatedUser>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   hasRole: (...roles: UserRole[]) => boolean;
@@ -33,6 +35,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     registerSessionExpiredHandler(() => {
       setUser(null);
       setAccessToken(null);
+      setAuthMethod("github_oauth");
       setSessionExpired(true);
     });
     return () => {
@@ -44,6 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const me = await authService.getMe();
       setUser(me);
+      setAuthMethod(me.auth_method === "passkey" ? "passkey" : "github_oauth");
       setSessionExpired(false);
     } catch {
       setUser(null);
@@ -58,6 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((me) => {
         if (active) {
           setUser(me);
+          setAuthMethod(me.auth_method === "passkey" ? "passkey" : "github_oauth");
           setSessionExpired(false);
         }
       })
@@ -90,14 +95,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return tokenRes.user;
   }, []);
 
+  const loginWithPasskey = useCallback(async (challengeId: string, credential: unknown) => {
+    const tokenRes = await adminAuthService.verifyLogin(challengeId, credential);
+    setUser(tokenRes.user);
+    setSessionExpired(false);
+    return tokenRes.user;
+  }, []);
+
   const logout = useCallback(async () => {
     try {
-      await authService.logout();
+      if (user?.auth_method === "passkey") {
+        await adminAuthService.logoutAdmin();
+      } else {
+        await authService.logout();
+      }
     } finally {
       setUser(null);
       setSessionExpired(false);
     }
-  }, []);
+  }, [user?.auth_method]);
 
   const hasRole = useCallback(
     (...roles: UserRole[]) => {
@@ -120,6 +136,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         clearSessionExpired,
         startGitHubLogin,
         completeOAuthExchange,
+        loginWithPasskey,
         logout,
         refreshUser,
         hasRole,

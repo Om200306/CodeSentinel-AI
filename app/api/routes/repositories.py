@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -34,7 +34,7 @@ from app.schemas.repository_rbac import (
 )
 from app.services.audit_service import audit_service
 from app.services.authorization_service import PERM_REPO_SETTINGS
-from app.services.github_service import github_token_scope
+from app.services.github_service import GitHubTokenMissingError, github_token_scope
 from app.services.invitation_service import invitation_service
 from app.services.repository_service import repository_service
 
@@ -73,6 +73,7 @@ def _require_can_connect_repo(
     *,
     org_id: int,
     current_user: User,
+    request: Request | None = None,
 ) -> None:
     if current_user.platform_role == "super_admin":
         return
@@ -89,6 +90,13 @@ def _require_can_connect_repo(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only Super Admins or Organization Admins can connect repositories.",
         )
+    if request is not None and getattr(current_user, "auth_policy", "github_oauth") == "passkey_only":
+        amr = getattr(request.state, "auth_amr", None) or []
+        if "webauthn" not in amr or "uv" not in amr:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Passkey authentication with user verification is required.",
+            )
 
 
 @router.post(
@@ -98,13 +106,14 @@ def _require_can_connect_repo(
 )
 def connect_repository(
     org_id: int,
+    request: Request,
     payload: RepositoryConnectRequest,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
     gh_token: Annotated[str | None, Depends(get_user_github_token)],
 ):
     """Connect a GitHub repository to an active organization (Super Admin or Org Admin)."""
-    _require_can_connect_repo(db, org_id=org_id, current_user=current_user)
+    _require_can_connect_repo(db, org_id=org_id, current_user=current_user, request=request)
     try:
         with github_token_scope(gh_token):
             repo, org = repository_service.connect_repository_to_organization(
@@ -125,6 +134,8 @@ def connect_repository(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except GitHubTokenMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except SQLAlchemyError as exc:

@@ -1,8 +1,12 @@
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pathlib import Path
 
 from app.api.routes import (
     admin,
+    admin_auth,
+    admin_passkeys,
+    admin_verification,
     auth,
     github,
     github_app,
@@ -36,6 +40,7 @@ from app.core.security import (
 
 configure_logging()
 install_secret_log_filter()
+VERSION = Path("VERSION").read_text().strip() if Path("VERSION").exists() else "0.1.0"
 
 if settings.SENTRY_DSN.strip():
     try:
@@ -47,7 +52,7 @@ if settings.SENTRY_DSN.strip():
 app = FastAPI(
     title="CodeSentinel AI",
     description="CodeSentinel AI – Automated Code Review & Security Agent",
-    version="0.1.0",
+    version=VERSION,
 )
 
 register_exception_handlers(app)
@@ -76,6 +81,9 @@ app.add_middleware(
 _FEATURE_ROUTERS = (
     auth.router,
     me.router,
+    admin_auth.router,
+    admin_verification.router,
+    admin_passkeys.router,
     admin.router,
     organizations.router,
     github_app.router,
@@ -110,5 +118,5 @@ def hello():
     return {
         "message": "CodeSentinel AI backend is running.",
         "status": "running",
-        "api_versions": ["v1"],
+        "api_versions": VERSION,
     }

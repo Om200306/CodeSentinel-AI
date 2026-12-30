@@ -84,7 +84,7 @@ services:
       context: .
       dockerfile: docker/Dockerfile.worker
     container_name: codesentinel-celery-worker
-    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,celery", "--loglevel=INFO"]
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "-Q", "reviews,sandbox,health,emails,celery", "--loglevel=INFO"]
     restart: unless-stopped
     env_file:
       - .env

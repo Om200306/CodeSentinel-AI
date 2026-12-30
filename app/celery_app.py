@@ -21,6 +21,7 @@ CELERY_QUEUES: tuple[Queue, ...] = (
     Queue("reviews"),
     Queue("sandbox"),
     Queue("health"),
+    Queue("emails"),
     Queue("celery"),
 )
 
@@ -42,6 +43,7 @@ def create_celery_app() -> Celery:
         broker=broker_url,
         backend=result_backend,
         include=[
+            "app.tasks.email_tasks",
             "app.tasks.health_tasks",
             "app.tasks.review_tasks",
             "app.tasks.test_tasks",
@@ -62,6 +64,9 @@ def create_celery_app() -> Celery:
             "codesentinel.tasks.run_sandbox_tests": {"queue": "sandbox"},
             "codesentinel.tasks.ping": {"queue": "health"},
             "codesentinel.tasks.reap_stuck_jobs": {"queue": "health"},
+            "codesentinel.tasks.send_admin_verification_email": {"queue": "emails"},
+            "codesentinel.tasks.send_admin_recovery_alert": {"queue": "emails"},
+            "codesentinel.tasks.expire_stale_admin_verifications": {"queue": "health"},
         },
         task_track_started=True,
         task_acks_late=True,
@@ -87,6 +92,10 @@ def create_celery_app() -> Celery:
         beat_schedule={
             "reap-stuck-jobs-every-5m": {
                 "task": "codesentinel.tasks.reap_stuck_jobs",
+                "schedule": 300.0,
+            },
+            "expire-stale-admin-verifications-every-5m": {
+                "task": "codesentinel.tasks.expire_stale_admin_verifications",
                 "schedule": 300.0,
             },
         },
@@ -126,6 +135,9 @@ def _on_celery_task_failure(
         from app.services.job_service import job_service
 
         task_name = getattr(sender, "name", str(sender or "unknown"))
+        if task_name.startswith("codesentinel.tasks.send_admin_"):
+            logger.error("Admin security email task %s failed (payload redacted).", task_id)
+            return
         job_service.push_dead_letter(
             task_id=str(task_id),
             task_name=task_name,

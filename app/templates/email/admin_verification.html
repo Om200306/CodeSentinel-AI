@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>CodeSentinel AI — Admin Approval Required</title></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:24px;">
+  <div style="max-width:560px; margin:0 auto; background:#1e293b; border:1px solid #334155; border-radius:12px; padding:28px;">
+    <h1 style="margin:0 0 8px; font-size:20px; color:#f8fafc;">CodeSentinel AI — Approval Required</h1>
+    <p style="margin:0 0 20px; font-size:14px; color:#94a3b8;">
+      A privileged administrative action requires explicit review from the centralized security approver.
+    </p>
+    <table style="width:100%; border-collapse:collapse; font-size:13px; margin-bottom:20px;">
+      <tr><td style="padding:6px 0; color:#94a3b8; width:140px;">Operation</td><td style="padding:6px 0; color:#f8fafc; font-weight:600;">{operation_type}</td></tr>
+      <tr><td style="padding:6px 0; color:#94a3b8;">Target Email</td><td style="padding:6px 0; color:#f8fafc; font-weight:600;">{target_email}</td></tr>
+      <tr><td style="padding:6px 0; color:#94a3b8;">Requested Role</td><td style="padding:6px 0; color:#38bdf8; font-weight:600;">{requested_role}</td></tr>
+      {organization_html_row}
+      <tr><td style="padding:6px 0; color:#94a3b8;">Request ID</td><td style="padding:6px 0; color:#cbd5e1; font-family:monospace;">{request_id}</td></tr>
+      <tr><td style="padding:6px 0; color:#94a3b8;">Requested At</td><td style="padding:6px 0; color:#cbd5e1;">{requested_at}</td></tr>
+      <tr><td style="padding:6px 0; color:#94a3b8;">Expires At</td><td style="padding:6px 0; color:#fbbf24; font-weight:600;">{expires_at}</td></tr>
+    </table>
+    <div style="margin:24px 0;">
+      <a href="{approval_url}" style="display:inline-block; background:#0284c7; color:#ffffff; text-decoration:none; padding:12px 20px; border-radius:8px; font-weight:600; font-size:14px;">
+        Review Approval Request
+      </a>
+    </div>
+    <p style="margin:16px 0 0; font-size:12px; color:#94a3b8; line-height:1.5;">
+      Opening this link only displays request details and does <strong>not</strong> automatically approve anything.
+      Approval never registers a passkey on your device or creates an authenticated session.
+    </p>
+  </div>
+</body>
+</html>

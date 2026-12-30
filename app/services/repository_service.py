@@ -2,13 +2,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 from github.GithubException import GithubException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import (
     VALID_REPOSITORY_STATUSES,
+    BackgroundJob,
     GitHubInstallation,
     Organization,
     OrganizationMember,
@@ -19,7 +20,11 @@ from app.models import (
 from app.services.audit_service import audit_service
 from app.services.authorization_service import authorization_service
 from app.services.github_app_service import github_app_service
-from app.services.github_service import github_services, github_token_scope
+from app.services.github_service import (
+    GitHubTokenMissingError,
+    github_services,
+    github_token_scope,
+)
 
 
 class RepositoryService:
@@ -55,9 +60,13 @@ class RepositoryService:
         record_login: bool = False,
     ) -> User:
         """Register or update a GitHub user from verified identity metadata."""
-        is_bootstrap_admin = settings.is_bootstrap_super_admin(
-            github_user_id=github_user_id,
-            username=username,
+        # Once centralized Admin approval is configured, GitHub login must never auto-elevate.
+        is_bootstrap_admin = (
+            not (settings.ADMIN_VERIFICATION_EMAIL_ID or "").strip()
+            and settings.is_bootstrap_super_admin(
+                github_user_id=github_user_id,
+                username=username,
+            )
         )
 
         def _sync_fields(target: User) -> bool:
@@ -80,10 +89,18 @@ class RepositoryService:
             ):
                 target.encrypted_github_token = encrypted_github_token
                 changed = True
-            if is_bootstrap_admin and target.platform_role != "super_admin":
+            if (
+                is_bootstrap_admin
+                and getattr(target, "auth_policy", "github_oauth") != "passkey_only"
+                and target.platform_role != "super_admin"
+            ):
                 target.platform_role = "super_admin"
                 changed = True
-            if is_bootstrap_admin and target.role != "admin":
+            if (
+                is_bootstrap_admin
+                and getattr(target, "auth_policy", "github_oauth") != "passkey_only"
+                and target.role != "admin"
+            ):
                 target.role = "admin"
                 changed = True
             if record_login:
@@ -417,6 +434,11 @@ class RepositoryService:
                     repo_data = github_services.get_repo_detail(owner, repo_name)
             else:
                 repo_data = github_services.get_repo_detail(owner, repo_name)
+        except GitHubTokenMissingError as exc:
+            raise GitHubTokenMissingError(
+                "No GitHub authentication token is available for this session. "
+                "Link and select a GitHub App installation for this organization before connecting a repository."
+            ) from exc
         except GithubException as exc:
             if exc.status == 404:
                 raise LookupError(
@@ -530,14 +552,17 @@ class RepositoryService:
         try:
             repo = db.scalar(
                 select(Repository)
-                .where(
-                    Repository.id == repository_id,
-                    Repository.organization_id == org_id,
-                )
+                .where(Repository.id == repository_id)
                 .with_for_update()
             )
-            if repo is None or repo.status == "disconnected":
+            if (
+                repo is None
+                or repo.status == "disconnected"
+                or (repo.organization_id is not None and repo.organization_id != org_id)
+            ):
                 raise LookupError("Repository not found in this organization.")
+
+            adopting_legacy = repo.organization_id is None
 
             self._ensure_active_org_member(
                 db,
@@ -548,7 +573,7 @@ class RepositoryService:
             now = datetime.now(UTC)
             previous_owner_id = repo.owner_user_id
 
-            if previous_owner_id == target_user.id:
+            if not adopting_legacy and previous_owner_id == target_user.id:
                 existing_owner_row = db.scalar(
                     select(RepositoryMember).where(
                         RepositoryMember.repository_id == repo.id,
@@ -569,6 +594,22 @@ class RepositoryService:
                     db.commit()
                     db.refresh(existing_owner_row)
                 return existing_owner_row, target_user
+
+            if adopting_legacy:
+                # Attach the legacy repo to org_id and flush BEFORE inserting RepositoryMember
+                # so composite FK fk_repo_members_org_repo (organization_id, repository_id) passes.
+                repo.organization_id = org_id
+                repo.owner_user_id = target_user.id
+                repo.updated_at = now
+                db.flush()
+                db.execute(
+                    update(BackgroundJob)
+                    .where(
+                        BackgroundJob.repository_id == repo.id,
+                        BackgroundJob.organization_id.is_(None),
+                    )
+                    .values(organization_id=org_id)
+                )
 
             current_owner_rows = list(
                 db.scalars(
@@ -612,6 +653,14 @@ class RepositoryService:
             repo.owner_user_id = target_user.id
             repo.updated_at = now
 
+            audit_metadata: dict[str, Any] = {
+                "previous_owner_user_id": previous_owner_id,
+                "new_owner_user_id": target_user.id,
+                "previous_owner_new_role": previous_owner_new_role,
+            }
+            if adopting_legacy:
+                audit_metadata["legacy_repo_adopted"] = True
+
             self._record_repo_audit(
                 db,
                 actor_user_id=actor_user.id,
@@ -620,11 +669,7 @@ class RepositoryService:
                 action="repo.owner_assigned",
                 target_type="repository",
                 target_id=str(repo.id),
-                metadata={
-                    "previous_owner_user_id": previous_owner_id,
-                    "new_owner_user_id": target_user.id,
-                    "previous_owner_new_role": previous_owner_new_role,
-                },
+                metadata=audit_metadata,
             )
             db.commit()
             db.refresh(target_member)
@@ -645,9 +690,18 @@ class RepositoryService:
     ) -> tuple[Repository, Organization, RepositoryMember]:
         """Resolve repository + active org + active membership, enforcing role if specified."""
         row = db.execute(
-            select(Repository, Organization, OrganizationMember, RepositoryMember)
-            .join(Organization, Organization.id == Repository.organization_id)
-            .join(
+            select(
+                Repository,
+                Organization,
+                OrganizationMember,
+                RepositoryMember,
+            )
+            .select_from(Repository)
+            .outerjoin(
+                Organization,
+                Organization.id == Repository.organization_id,
+            )
+            .outerjoin(
                 OrganizationMember,
                 (OrganizationMember.organization_id == Organization.id)
                 & (OrganizationMember.user_id == user_id),

@@ -34,7 +34,7 @@ router = APIRouter(
 _optional_bearer = HTTPBearer(auto_error=False)
 
 
-def _to_user_response(user: User) -> AuthenticatedUserResponse:
+def _to_user_response(user: User, *, auth_method: str | None = None) -> AuthenticatedUserResponse:
     return AuthenticatedUserResponse(
         id=user.id,
         github_user_id=user.github_user_id,
@@ -44,6 +44,9 @@ def _to_user_response(user: User) -> AuthenticatedUserResponse:
         avatar_url=user.avatar_url,
         role=user.role,  # type: ignore[arg-type]
         platform_role=getattr(user, "platform_role", "user"),  # type: ignore[arg-type]
+        account_status=getattr(user, "account_status", "active"),
+        auth_policy=getattr(user, "auth_policy", "github_oauth"),
+        auth_method=auth_method or getattr(user, "auth_policy", "github_oauth"),
         is_active=user.is_active,
         has_github_token=bool(user.encrypted_github_token),
         last_login_at=user.last_login_at,
@@ -73,13 +76,13 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
         secure=secure,
         samesite=samesite,  # type: ignore[arg-type]
         max_age=max(3600, int(settings.REFRESH_TOKEN_EXPIRE_DAYS) * 86400),
-        path="/auth",
+        path="/",
     )
 
 
 def _clear_auth_cookies(response: Response) -> None:
     response.delete_cookie(key=ACCESS_COOKIE_NAME, path="/")
-    response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/auth")
+    response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/")
 
 
 @router.get(
@@ -278,7 +281,7 @@ def refresh_access_token(
             db=db,
             refresh_token=raw_refresh,
             user_agent=request.headers.get("user-agent"),
-            ip_address=request.client.host if request.client else None,
+            ip_address=resolve_client_ip(request),
         )
     except ValueError as exc:
         _clear_auth_cookies(response)
@@ -337,11 +340,13 @@ def logout(
         or (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
     )
     access_jti: str | None = None
+    actor_user_id: int | None = None
     if raw_access and raw_access.count(".") == 2:
         try:
             decoded = auth_service.decode_access_token(raw_access)
             access_jti = str(decoded.get("jti") or "") or None
-        except ValueError:
+            actor_user_id = int(decoded["sub"]) if decoded.get("sub") else None
+        except (ValueError, TypeError):
             access_jti = None
 
     try:
@@ -352,7 +357,7 @@ def logout(
         )
         audit_service.record_audit_event(
             db,
-            actor_user_id=None,
+            actor_user_id=actor_user_id,
             organization_id=None,
             repository_id=None,
             action="auth.logout",
@@ -378,7 +383,8 @@ def logout(
     status_code=status.HTTP_200_OK,
 )
 def get_me(
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Return the currently authenticated user's profile and role without exposing tokens."""
-    return _to_user_response(current_user)
+    return _to_user_response(current_user, auth_method=getattr(request.state, "auth_method", None))
