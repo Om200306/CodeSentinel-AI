@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.logging import set_log_context
 from app.database.session import get_db
-from app.models import Organization, OrganizationMember, Repository, User
+from app.models import AuthSession, Organization, OrganizationMember, Repository, User
 from app.services.auth_service import ACCESS_COOKIE_NAME, auth_service
 from app.services.authorization_service import (
     RepoAccessResolution,
@@ -90,8 +90,22 @@ def get_current_user(
                 detail="User account is deactivated.",
             )
 
+        auth_method = str(payload.get("auth_method") or "github_oauth")
+        amr = payload.get("amr") if isinstance(payload.get("amr"), list) else [auth_method]
+        if auth_method == "passkey":
+            sid = payload.get("sid")
+            if isinstance(sid, int):
+                s_row = db.get(AuthSession, sid)
+                if s_row is None or s_row.revoked_at is not None or s_row.user_id != user.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session has been revoked.",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
         request.state.auth_jti = payload.get("jti")
-        request.state.auth_method = "jwt"
+        request.state.auth_method = auth_method
+        request.state.auth_amr = amr
+        request.state.auth_time = payload.get("auth_time")
         set_log_context(user_id=user.id)
         return user
 
@@ -128,6 +142,11 @@ def get_current_user(
             detail="Failed to resolve authenticated user.",
         ) from exc
 
+    if auth_service.is_passkey_required_for_user(db, user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative accounts cannot authenticate with GitHub PAT tokens.",
+        )
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -136,6 +155,7 @@ def get_current_user(
 
     request.state.raw_github_token = token
     request.state.auth_method = "github_pat"
+    request.state.auth_amr = ["github_pat"]
     set_log_context(user_id=user.id)
     return user
 
@@ -168,14 +188,73 @@ def require_roles(*allowed_roles: str) -> Callable[..., User]:
     return _role_guard
 
 
-def require_super_admin(
+def _has_passkey_uv(request: Request) -> bool:
+    amr = getattr(request.state, "auth_amr", None) or []
+    return "webauthn" in amr and "uv" in amr
+
+
+def require_admin_passkey_session(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
-    """Enforce platform-level Super Admin authorization."""
+    """Require an active Admin account authenticated with a verified WebAuthn passkey."""
+    if not auth_service.is_admin_account(db, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative privileges required for this operation.",
+        )
+    if getattr(current_user, "account_status", "active") != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative account is not active.",
+        )
+    if not _has_passkey_uv(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Passkey authentication with user verification is required.",
+        )
+    return current_user
+
+
+def require_super_admin(
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    """Enforce platform-level Super Admin authorization (and passkey UV when policy applies)."""
     if getattr(current_user, "platform_role", "user") != "super_admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Super Admin privileges required for this operation.",
+        )
+    if getattr(current_user, "auth_policy", "github_oauth") == "passkey_only" and not _has_passkey_uv(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Passkey authentication with user verification is required for Super Admin access.",
+        )
+    return current_user
+
+
+def require_super_admin_passkey(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    """Strictly require a Super Admin authenticated via WebAuthn passkey with user verification."""
+    if getattr(current_user, "platform_role", "user") != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super Admin privileges required for this operation.",
+        )
+    if getattr(current_user, "account_status", "active") != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative account is not active.",
+        )
+    if not _has_passkey_uv(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Passkey authentication with user verification is required.",
         )
     return current_user
 

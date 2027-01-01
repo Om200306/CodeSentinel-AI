@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -206,6 +206,7 @@ def list_organization_repositories(
     status_code=status.HTTP_200_OK,
 )
 def list_organization_audit_logs(
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     auth_ctx: Annotated[OrganizationAuthContext, Depends(require_org_member)],
     repository_id: Annotated[int | None, Query()] = None,
@@ -225,6 +226,13 @@ def list_organization_audit_logs(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only Organization Admins or Super Admins can inspect organization audit logs.",
         )
+    if getattr(auth_ctx.user, "auth_policy", "github_oauth") == "passkey_only":
+        amr = getattr(request.state, "auth_amr", None) or []
+        if "webauthn" not in amr or "uv" not in amr:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Passkey authentication with user verification is required.",
+            )
     try:
         items, total = audit_service.list_audit_logs(
             db=db,

@@ -4,6 +4,7 @@ export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
 let inMemoryAccessToken: string | null = null;
+let inMemoryAuthMethod: "github_oauth" | "passkey" = "github_oauth";
 let refreshPromise: Promise<string | null> | null = null;
 let sessionExpiredHandler: (() => void) | null = null;
 
@@ -13,6 +14,10 @@ export function setAccessToken(token: string | null): void {
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
+}
+
+export function setAuthMethod(method: "github_oauth" | "passkey"): void {
+  inMemoryAuthMethod = method;
 }
 
 export function registerSessionExpiredHandler(handler: (() => void) | null): void {
@@ -66,6 +71,15 @@ const AUTH_NO_REFRESH_PATHS = [
   "/auth/github/exchange",
   "/auth/refresh",
   "/auth/logout",
+  "/admin/auth/login/",
+  "/admin/auth/refresh",
+  "/admin/auth/logout",
+  "/admin/auth/recovery/",
+  "/admin/verification/preview",
+  "/admin/verification/approve",
+  "/admin/verification/reject",
+  "/admin/passkeys/enrollment/bind",
+  "/admin/passkeys/register/",
 ];
 
 interface RetryableRequestConfig extends InternalAxiosRequestConfig {
@@ -82,7 +96,7 @@ apiClient.interceptors.request.use((config) => {
 async function attemptSingleRefresh(): Promise<string | null> {
   if (!refreshPromise) {
     refreshPromise = apiClient
-      .post<{ access_token: string }>("/auth/refresh")
+      .post<{ access_token: string }>(inMemoryAuthMethod === "passkey" ? "/admin/auth/refresh" : "/auth/refresh")
       .then((res) => {
         const nextToken = res.data?.access_token ?? null;
         setAccessToken(nextToken);

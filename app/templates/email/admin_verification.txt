@@ -1,0 +1,18 @@
+CodeSentinel AI — Administrative Approval Required
+
+A privileged administrative operation requires your explicit approval.
+
+Operation:      {operation_type}
+Target Email:   {target_email}
+Requested Role: {requested_role}
+{organization_line}Request ID:     {request_id}
+Requested At:   {requested_at}
+Expires At:     {expires_at}
+
+Review this request (opening the link does NOT approve it automatically):
+{approval_url}
+
+Security Reminder:
+- Verify this request with the requester through an independent channel before approving.
+- Approving this request does NOT register a passkey on your device or create a login session.
+- If you did not expect this request, click Reject on the review page or ignore until expiry.

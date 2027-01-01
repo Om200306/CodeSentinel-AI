@@ -8,13 +8,16 @@ class AuthenticatedUserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    github_user_id: int
+    github_user_id: int | None = None
     username: str
     email: str | None = None
     email_verified: bool = False
     avatar_url: str | None = None
     role: Literal["admin", "developer", "viewer"]
     platform_role: Literal["super_admin", "user"] = "user"
+    account_status: str = "active"
+    auth_policy: str = "github_oauth"
+    auth_method: str = "github_oauth"
     is_active: bool
     has_github_token: bool = False
     last_login_at: datetime | None = None
@@ -52,13 +55,15 @@ class AdminUserItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    github_user_id: int
+    github_user_id: int | None = None
     username: str
     email: str | None = None
     email_verified: bool = False
     avatar_url: str | None = None
     role: str
     platform_role: Literal["super_admin", "user"] = "user"
+    account_status: str = "active"
+    auth_policy: str = "github_oauth"
     is_active: bool
     last_login_at: datetime | None = None
     created_at: datetime

@@ -19,8 +19,12 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.security import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME  # noqa: F401
-from app.models import AuthSession, User
+from app.core.security import (
+    ACCESS_COOKIE_NAME,
+    ENROLL_COOKIE_NAME,  # noqa: F401
+    REFRESH_COOKIE_NAME,  # noqa: F401
+)
+from app.models import AuthSession, OrganizationMember, User
 from app.services.github_service import github_services
 from app.services.redis_service import get_redis_client
 from app.services.repository_service import repository_service
@@ -210,6 +214,10 @@ class AuthService:
             encrypted_github_token=encrypted_token,
             record_login=True,
         )
+        if self.is_passkey_required_for_user(db, user):
+            raise PermissionError(
+                "Administrative accounts must sign in using a registered passkey."
+            )
         if not user.is_active:
             raise PermissionError("User account is deactivated.")
 
@@ -218,24 +226,62 @@ class AuthService:
             user=user,
             user_agent=user_agent,
             ip_address=ip_address,
+            auth_method="github_oauth",
+            user_verified=False,
         )
         return user, access_token, refresh_token, redirect_uri
 
     @staticmethod
-    def create_access_token(user: User, *, jti: str | None = None) -> str:
+    def is_admin_account(db: Session, user: User) -> bool:
+        """Return True if the user holds any platform or organization administrative role."""
+        if getattr(user, "platform_role", "user") == "super_admin":
+            return True
+        if getattr(user, "role", "developer") == "admin":
+            return True
+        has_org_admin = db.scalar(
+            select(OrganizationMember.id).where(
+                OrganizationMember.user_id == user.id,
+                OrganizationMember.role == "org_admin",
+                OrganizationMember.status == "active",
+            )
+        )
+        return has_org_admin is not None
+
+    @staticmethod
+    def is_passkey_required_for_user(db: Session, user: User) -> bool:
+        """Return True if this account is locked to passkey-only authentication."""
+        return getattr(user, "auth_policy", "github_oauth") == "passkey_only"
+
+    @staticmethod
+    def create_access_token(
+        user: User,
+        *,
+        jti: str | None = None,
+        auth_method: str = "github_oauth",
+        user_verified: bool = False,
+        auth_time: int | None = None,
+        sid: int | None = None,
+    ) -> str:
         """Issue a signed short-lived CodeSentinel JWT access token."""
         now = datetime.now(UTC)
+        now_ts = int(now.timestamp())
         exp = now + timedelta(minutes=max(1, int(settings.ACCESS_TOKEN_EXPIRE_MINUTES)))
-        payload = {
+        amr = ["webauthn", "uv"] if (auth_method == "passkey" and user_verified) else [auth_method]
+        payload: dict[str, Any] = {
             "sub": str(user.id),
             "username": user.username,
             "role": user.role,
             "platform_role": user.platform_role,
             "type": "access",
+            "auth_method": auth_method,
+            "amr": amr,
+            "auth_time": auth_time if auth_time is not None else now_ts,
             "jti": jti or str(uuid4()),
-            "iat": int(now.timestamp()),
+            "iat": now_ts,
             "exp": int(exp.timestamp()),
         }
+        if sid is not None:
+            payload["sid"] = sid
         return jwt.encode(
             payload,
             settings.effective_jwt_secret,
@@ -269,11 +315,15 @@ class AuthService:
         user: User,
         user_agent: str | None = None,
         ip_address: str | None = None,
+        auth_method: str = "github_oauth",
+        user_verified: bool = False,
+        authenticated_at: datetime | None = None,
     ) -> tuple[str, str]:
         """Create a persistent AuthSession and return (access_token, refresh_token)."""
         jti = str(uuid4())
         refresh_token = secrets.token_urlsafe(48)
         now = datetime.now(UTC)
+        auth_dt = authenticated_at or now
         expires_at = now + timedelta(days=max(1, int(settings.REFRESH_TOKEN_EXPIRE_DAYS)))
 
         session_row = AuthSession(
@@ -283,15 +333,26 @@ class AuthService:
             expires_at=expires_at,
             user_agent=(user_agent or "")[:500] or None,
             ip_address=(ip_address or "")[:64] or None,
+            auth_method=auth_method,
+            authenticated_at=auth_dt,
+            user_verified=bool(user_verified),
         )
         try:
             db.add(session_row)
             db.commit()
+            db.refresh(session_row)
         except Exception:
             db.rollback()
             raise
 
-        access_token = self.create_access_token(user, jti=jti)
+        access_token = self.create_access_token(
+            user,
+            jti=jti,
+            auth_method=auth_method,
+            user_verified=user_verified,
+            auth_time=int(_ensure_utc(auth_dt).timestamp()),
+            sid=session_row.id,
+        )
         return access_token, refresh_token
 
     def refresh_session_tokens(
@@ -301,6 +362,7 @@ class AuthService:
         refresh_token: str,
         user_agent: str | None = None,
         ip_address: str | None = None,
+        require_passkey: bool = False,
     ) -> tuple[User, str, str]:
         """Rotate a valid refresh session and return (user, new_access_token, new_refresh_token)."""
         token_hash = _hash_token(refresh_token)
@@ -323,6 +385,14 @@ class AuthService:
         if user is None or not user.is_active:
             raise PermissionError("User account is unavailable or deactivated.")
 
+        session_method = getattr(session_row, "auth_method", "github_oauth")
+        session_uv = bool(getattr(session_row, "user_verified", False))
+        session_auth_at = getattr(session_row, "authenticated_at", None) or session_row.created_at
+        if require_passkey and (session_method != "passkey" or not session_uv):
+            raise PermissionError("A passkey-authenticated session is required.")
+        if not require_passkey and self.is_passkey_required_for_user(db, user) and session_method != "passkey":
+            raise PermissionError("Administrative accounts must sign in using a registered passkey.")
+
         try:
             session_row.revoked_at = now
             self.revoke_jti(session_row.token_jti)
@@ -336,6 +406,9 @@ class AuthService:
             user=user,
             user_agent=user_agent,
             ip_address=ip_address,
+            auth_method=session_method,
+            user_verified=session_uv,
+            authenticated_at=session_auth_at,
         )
         return user, new_access, new_refresh
 

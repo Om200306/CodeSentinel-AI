@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -37,10 +38,12 @@ from app.schemas.repository_rbac import (
 )
 from app.services.audit_service import audit_service
 from app.services.auth_service import auth_service
-from app.services.github_service import github_token_scope
+from app.services.github_service import GitHubTokenMissingError, github_token_scope
 from app.services.job_service import job_service
 from app.services.organization_service import organization_service
 from app.services.repository_service import repository_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/admin",
@@ -129,6 +132,15 @@ def update_user_platform_role(
             detail="User not found.",
         )
 
+    if target.platform_role != "super_admin" and payload.platform_role == "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Direct promotion to super_admin is disabled. "
+                "Use the centralized CLI enrollment workflow with ADMIN_VERIFICATION_EMAIL_ID approval."
+            ),
+        )
+
     if (
         target.id == super_admin.id
         and target.platform_role == "super_admin"
@@ -208,6 +220,15 @@ def update_user_role(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found.",
+        )
+
+    if target.role != "admin" and payload.role == "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Direct promotion to admin/super_admin is disabled. "
+                "Use the centralized enrollment workflow with ADMIN_VERIFICATION_EMAIL_ID approval."
+            ),
         )
 
     if (
@@ -575,6 +596,8 @@ def admin_connect_repository(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except GitHubTokenMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
@@ -627,6 +650,11 @@ def assign_initial_repository_owner(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
+        logger.exception(
+            "Failed to assign repository owner for org_id=%s repo_id=%s",
+            org_id,
+            repo_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to assign repository owner.",

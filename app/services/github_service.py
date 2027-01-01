@@ -7,6 +7,10 @@ from github import Auth, Github
 
 from app.config import settings
 
+class GitHubTokenMissingError(RuntimeError):
+    """Raised when no GitHub token is available for the current repository or session."""
+
+
 _GITHUB_TOKEN_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "codesentinel_github_token",
     default=None,
@@ -53,7 +57,7 @@ class GithubServices:
                     self._default_token = configured
                 return self._default_client
 
-        raise RuntimeError(
+        raise GitHubTokenMissingError(
             "GitHub authentication token is not available for this repository or session."
         )
 

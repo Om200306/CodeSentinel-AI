@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_DEFAULT_PER_MINUTE: int = 120
     RATE_LIMIT_AUTH_PER_MINUTE: int = 30
+    RATE_LIMIT_ADMIN_AUTH_PER_MINUTE: int = 15
+    RATE_LIMIT_ADMIN_VERIFY_PER_MINUTE: int = 10
     RATE_LIMIT_REVIEW_PER_MINUTE: int = 20
     RATE_LIMIT_FAIL_OPEN: bool = True
     TRUST_PROXY_HEADERS: bool = False
@@ -64,6 +66,18 @@ class Settings(BaseSettings):
     JOB_STUCK_TIMEOUT_SECONDS: int = 900
     BOOTSTRAP_ADMIN_USERNAMES: str = ""
     BOOTSTRAP_SUPER_ADMIN_GITHUB_IDS: str = ""
+
+    # Passwordless Admin Authentication (WebAuthn/FIDO2) & Centralized Approval
+    ADMIN_VERIFICATION_EMAIL_ID: str = ""
+    ADMIN_VERIFICATION_TOKEN_EXPIRY_MINUTES: int = 15
+    ADMIN_APPROVER_REQUIRE_PASSKEY: bool = False
+    ADMIN_STEP_UP_MAX_AGE_SECONDS: int = 300
+    ADMIN_MAX_PASSKEYS_PER_USER: int = 10
+    WEBAUTHN_RP_ID: str = "localhost"
+    WEBAUTHN_RP_NAME: str = "CodeSentinel AI"
+    WEBAUTHN_ALLOWED_ORIGINS: str = "http://localhost:5173"
+    WEBAUTHN_CHALLENGE_EXPIRY_SECONDS: int = 300
+    FRONTEND_BASE_URL: str = ""
 
     # Invitations & Email Delivery (Phase 7)
     INVITATION_EXPIRE_DAYS: int = 7
@@ -221,6 +235,44 @@ class Settings(BaseSettings):
         return hashlib.sha256(raw.encode("utf-8")).digest()
 
     @property
+    def effective_frontend_base_url(self) -> str:
+        raw = (self.FRONTEND_BASE_URL or self.FRONTEND_URL or "http://localhost:5173").strip()
+        return raw.rstrip("/")
+
+    @property
+    def effective_admin_verification_email(self) -> str:
+        """Return strictly validated ADMIN_VERIFICATION_EMAIL_ID or fail securely."""
+        from email_validator import EmailNotValidError, validate_email
+
+        raw = (self.ADMIN_VERIFICATION_EMAIL_ID or "").strip()
+        if not raw:
+            raise RuntimeError(
+                "ADMIN_VERIFICATION_EMAIL_ID is not configured. "
+                "Admin account enrollment and passkey verification cannot proceed."
+            )
+        try:
+            parsed = validate_email(raw, check_deliverability=False)
+        except EmailNotValidError as exc:
+            raise RuntimeError(
+                "ADMIN_VERIFICATION_EMAIL_ID is invalid. "
+                "Configure a valid email address before proceeding."
+            ) from exc
+        return parsed.normalized
+
+    @property
+    def webauthn_allowed_origins_list(self) -> list[str]:
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in self.WEBAUTHN_ALLOWED_ORIGINS.split(",")
+            if origin.strip()
+        ]
+        if not origins:
+            fallback = self.effective_frontend_base_url
+            if fallback:
+                origins.append(fallback)
+        return origins
+
+    @property
     def allowed_redirect_origins(self) -> list[str]:
         origins = [
             origin.strip().rstrip("/")
@@ -366,6 +418,19 @@ class Settings(BaseSettings):
         bootstrap_id_ok = (not self.is_production) or bool(
             self.bootstrap_super_admin_github_ids_set
         )
+        try:
+            _ = self.effective_admin_verification_email
+            admin_verify_email_ok = True
+        except RuntimeError:
+            admin_verify_email_ok = False
+        webauthn_origins = self.webauthn_allowed_origins_list
+        webauthn_ok = bool((self.WEBAUTHN_RP_ID or "").strip()) and bool(webauthn_origins) and (
+            not self.is_production
+            or (
+                self.WEBAUTHN_RP_ID.strip().lower() not in {"localhost", "127.0.0.1"}
+                and all(o.startswith("https://") for o in webauthn_origins)
+            )
+        )
         retention_ok = (
             int(self.AUDIT_LOG_RETENTION_DAYS) >= 30
             and int(self.PRIVATE_REPO_DATA_RETENTION_DAYS) >= 1
@@ -461,6 +526,24 @@ class Settings(BaseSettings):
                 "detail": "Bootstrap Super Admin relies on immutable GitHub numeric IDs."
                 if bootstrap_id_ok
                 else "Configure BOOTSTRAP_SUPER_ADMIN_GITHUB_IDS for production.",
+            },
+            {
+                "id": "admin_verification_email",
+                "label": "Centralized Admin verification email configured",
+                "status": "pass" if admin_verify_email_ok else ("fail" if self.is_production else "warn"),
+                "severity": "critical",
+                "detail": "ADMIN_VERIFICATION_EMAIL_ID is configured and validated."
+                if admin_verify_email_ok
+                else "Set ADMIN_VERIFICATION_EMAIL_ID to a dedicated security mailbox.",
+            },
+            {
+                "id": "webauthn_rp_configuration",
+                "label": "WebAuthn RP ID and HTTPS origins configured",
+                "status": "pass" if webauthn_ok else ("fail" if self.is_production else "warn"),
+                "severity": "high",
+                "detail": f"RP ID '{self.WEBAUTHN_RP_ID}' with {len(webauthn_origins)} allowed origin(s)."
+                if webauthn_ok
+                else "Configure non-localhost WEBAUTHN_RP_ID and https:// WEBAUTHN_ALLOWED_ORIGINS.",
             },
             {
                 "id": "retention_policies",

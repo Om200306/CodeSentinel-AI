@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -27,6 +27,7 @@ def _require_org_installation_admin(
     *,
     org_id: int,
     current_user: User,
+    request: Request | None = None,
 ) -> Organization:
     org = db.get(Organization, org_id)
     if org is None or org.status == "deleted":
@@ -52,6 +53,13 @@ def _require_org_installation_admin(
         )
     if org.status != "active":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization is suspended.")
+    if request is not None and getattr(current_user, "auth_policy", "github_oauth") == "passkey_only":
+        amr = getattr(request.state, "auth_amr", None) or []
+        if "webauthn" not in amr or "uv" not in amr:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Passkey authentication with user verification is required.",
+            )
     return org
 
 
@@ -62,11 +70,12 @@ def _require_org_installation_admin(
 )
 def get_installation_setup_url(
     org_id: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Generate a signed GitHub App installation URL bound to org_id."""
-    _require_org_installation_admin(db, org_id=org_id, current_user=current_user)
+    _require_org_installation_admin(db, org_id=org_id, current_user=current_user, request=request)
     try:
         setup_url, state = github_app_service.build_installation_setup_url(
             organization_id=org_id,
@@ -87,12 +96,13 @@ def get_installation_setup_url(
 )
 def link_github_installation(
     org_id: int,
+    request: Request,
     payload: GitHubInstallationLinkRequest,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ):
     """Link a GitHub App installation ID to an organization."""
-    _require_org_installation_admin(db, org_id=org_id, current_user=current_user)
+    _require_org_installation_admin(db, org_id=org_id, current_user=current_user, request=request)
     try:
         inst = github_app_service.link_installation_to_organization(
             db,
@@ -124,11 +134,12 @@ def link_github_installation(
 )
 def list_org_installations(
     org_id: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ):
     """List GitHub App installations linked to an organization."""
-    _require_org_installation_admin(db, org_id=org_id, current_user=current_user)
+    _require_org_installation_admin(db, org_id=org_id, current_user=current_user, request=request)
     rows = list(
         db.scalars(
             select(GitHubInstallation)
@@ -149,12 +160,13 @@ def list_org_installations(
 )
 def list_installation_available_repositories(
     org_id: int,
+    request: Request,
     installation_pk: int,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_user)],
 ):
     """List GitHub repositories authorized under an organization's GitHub App installation."""
-    _require_org_installation_admin(db, org_id=org_id, current_user=current_user)
+    _require_org_installation_admin(db, org_id=org_id, current_user=current_user, request=request)
     try:
         items = github_app_service.list_installation_repositories(
             db,

@@ -5,6 +5,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Index,
     String,
     Text,
     false,
@@ -17,6 +18,13 @@ from app.database.base import Base
 
 VALID_USER_ROLES: tuple[str, ...] = ("admin", "developer", "viewer")
 VALID_PLATFORM_ROLES: tuple[str, ...] = ("super_admin", "user")
+VALID_ACCOUNT_STATUSES: tuple[str, ...] = (
+    "pending_enrollment",
+    "active",
+    "suspended",
+    "recovery_required",
+)
+VALID_AUTH_POLICIES: tuple[str, ...] = ("github_oauth", "passkey_only")
 
 
 class User(Base):
@@ -29,15 +37,30 @@ class User(Base):
             "platform_role IN ('super_admin', 'user')",
             name="ck_users_platform_role",
         ),
+        CheckConstraint(
+            "account_status IN ('pending_enrollment', 'active', 'suspended', 'recovery_required')",
+            name="ck_users_account_status",
+        ),
+        CheckConstraint(
+            "auth_policy IN ('github_oauth', 'passkey_only')",
+            name="ck_users_auth_policy",
+        ),
+        Index(
+            "uq_users_admin_email",
+            text("lower(email)"),
+            unique=True,
+            sqlite_where=text("auth_policy = 'passkey_only' AND email IS NOT NULL"),
+            postgresql_where=text("auth_policy = 'passkey_only' AND email IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
-    github_user_id: Mapped[int] = mapped_column(
+    github_user_id: Mapped[int | None] = mapped_column(
         BigInteger,
         unique=True,
         index=True,
-        nullable=False,
+        nullable=True,
     )
 
     username: Mapped[str] = mapped_column(
@@ -74,6 +97,22 @@ class User(Base):
         String(20),
         default="user",
         server_default=text("'user'"),
+        index=True,
+        nullable=False,
+    )
+
+    account_status: Mapped[str] = mapped_column(
+        String(30),
+        default="active",
+        server_default=text("'active'"),
+        index=True,
+        nullable=False,
+    )
+
+    auth_policy: Mapped[str] = mapped_column(
+        String(30),
+        default="github_oauth",
+        server_default=text("'github_oauth'"),
         index=True,
         nullable=False,
     )
@@ -132,5 +171,19 @@ class User(Base):
     sessions = relationship(
         "AuthSession",
         back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+    passkey_credentials = relationship(
+        "PasskeyCredential",
+        foreign_keys="[PasskeyCredential.user_id]",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+    verification_requests = relationship(
+        "AdminVerificationRequest",
+        foreign_keys="[AdminVerificationRequest.target_user_id]",
+        back_populates="target_user",
         cascade="all, delete-orphan",
     )
